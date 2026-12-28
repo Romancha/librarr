@@ -451,14 +451,6 @@ func (s *Server) persistSettingsLocked(values map[string]interface{}) error {
 	return os.WriteFile(s.cfg.SettingsFile, jsonBytes, 0600)
 }
 
-// persistSettings merges values into settings.json without touching the
-// live config (callers apply what they need themselves).
-func (s *Server) persistSettings(values map[string]interface{}) error {
-	s.settingsMu.Lock()
-	defer s.settingsMu.Unlock()
-	return s.persistSettingsLocked(values)
-}
-
 // normalizeSettingURLs repairs service base URLs in an incoming settings
 // payload — mainly by adding the "http://" a user leaves off when they type
 // "audiobookshelf:13378" into the Integrations form. Without a scheme every
