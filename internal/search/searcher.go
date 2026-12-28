@@ -72,6 +72,16 @@ func (m *Manager) ForeignLangFilterEnabled() bool {
 	return m.foreignLangFilter
 }
 
+// ResetSources clears open circuit breakers for the named sources.
+func (m *Manager) ResetSources(names ...string) {
+	if m == nil || m.health == nil {
+		return
+	}
+	for _, name := range names {
+		m.health.ResetSource(name)
+	}
+}
+
 // Search runs a query against all enabled sources for the given tab, returning combined results.
 // Use SearchWithAuthor for scored results.
 func (m *Manager) Search(ctx context.Context, tab, query string) ([]models.SearchResult, int64) {

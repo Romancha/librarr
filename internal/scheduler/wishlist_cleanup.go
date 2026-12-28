@@ -170,16 +170,17 @@ func (c *WishlistCleaner) libraryCandidates(ctx context.Context) ([]cleanupCandi
 		}
 	}
 
-	if c.cfg.HasAudiobookshelf() && c.cfg.ABSLibraryID != "" {
-		items, err := c.absLibraryCandidates(ctx, c.cfg.ABSLibraryID, "audiobook")
+	absURL, absToken, absLibID, absEbookLibID, _ := c.cfg.ABSConfig()
+	if absURL != "" && absToken != "" && absLibID != "" {
+		items, err := c.absLibraryCandidates(ctx, absURL, absToken, absLibID, "audiobook")
 		if err != nil {
 			slog.Warn("wishlist cleanup: failed to load ABS audiobook library", "error", err)
 		} else {
 			candidates = append(candidates, items...)
 		}
 	}
-	if c.cfg.HasAudiobookshelf() && c.cfg.ABSEbookLibraryID != "" {
-		items, err := c.absLibraryCandidates(ctx, c.cfg.ABSEbookLibraryID, "ebook")
+	if absURL != "" && absToken != "" && absEbookLibID != "" {
+		items, err := c.absLibraryCandidates(ctx, absURL, absToken, absEbookLibID, "ebook")
 		if err != nil {
 			slog.Warn("wishlist cleanup: failed to load ABS ebook library", "error", err)
 		} else {
@@ -208,8 +209,8 @@ type absCleanupItem struct {
 	} `json:"media"`
 }
 
-func (c *WishlistCleaner) absLibraryCandidates(ctx context.Context, libraryID, mediaType string) ([]cleanupCandidate, error) {
-	baseURL := strings.TrimRight(c.cfg.ABSURL, "/")
+func (c *WishlistCleaner) absLibraryCandidates(ctx context.Context, absURL, absToken, libraryID, mediaType string) ([]cleanupCandidate, error) {
+	baseURL := strings.TrimRight(absURL, "/")
 	if baseURL == "" || libraryID == "" {
 		return nil, nil
 	}
@@ -228,7 +229,7 @@ func (c *WishlistCleaner) absLibraryCandidates(ctx context.Context, libraryID, m
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Authorization", "Bearer "+c.cfg.ABSToken)
+		req.Header.Set("Authorization", "Bearer "+absToken)
 
 		resp, err := c.client.Do(req)
 		if err != nil {

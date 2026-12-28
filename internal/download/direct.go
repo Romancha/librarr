@@ -71,7 +71,8 @@ func (d *DirectDownloader) mirrors() []string {
 // When an account secret key is configured, tries the membership
 // fast_download API first, then falls back to public LibGen mirrors.
 func (d *DirectDownloader) DownloadFromAnnas(md5, title string, progressFn func(string)) (string, int64, string, error) {
-	if strings.TrimSpace(d.cfg.AnnasArchiveSecretKey) != "" {
+	_, secretKey := d.cfg.AnnasConfig()
+	if strings.TrimSpace(secretKey) != "" {
 		if progressFn != nil {
 			progressFn("Trying Anna's Archive fast download...")
 		}
@@ -131,9 +132,10 @@ func (d *DirectDownloader) DownloadFromAnnas(md5, title string, progressFn func(
 
 // downloadFromAnnasFast resolves membership fast_download.json and downloads the file.
 func (d *DirectDownloader) downloadFromAnnasFast(md5, title string, progressFn func(string)) (string, int64, error) {
-	downloadURL, err := d.fetchAnnasFastDownloadURL(md5)
+	domain, secretKey := d.cfg.AnnasConfig()
+	downloadURL, err := d.fetchAnnasFastDownloadURL(md5, domain, secretKey)
 	if err != nil {
-		return "", 0, redactSecret(err, d.cfg.AnnasArchiveSecretKey)
+		return "", 0, redactSecret(err, secretKey)
 	}
 	if progressFn != nil {
 		progressFn("Downloading via Anna's Archive fast download...")
@@ -143,9 +145,9 @@ func (d *DirectDownloader) downloadFromAnnasFast(md5, title string, progressFn f
 }
 
 // fetchAnnasFastDownloadURL calls AA fast_download API for one MD5 using the account secret key.
-func (d *DirectDownloader) fetchAnnasFastDownloadURL(md5 string) (string, error) {
-	domain := strings.TrimSpace(d.cfg.AnnasArchiveDomain)
-	key := strings.TrimSpace(d.cfg.AnnasArchiveSecretKey)
+func (d *DirectDownloader) fetchAnnasFastDownloadURL(md5, rawDomain, rawKey string) (string, error) {
+	domain := strings.TrimSpace(rawDomain)
+	key := strings.TrimSpace(rawKey)
 	if domain == "" || key == "" {
 		return "", fmt.Errorf("annas fast download requires domain and secret key")
 	}
@@ -454,8 +456,9 @@ func (d *DirectDownloader) downloadFileAttempt(client *http.Client, fileURL, tit
 	}
 
 	// Save to incoming directory.
+	incomingDir, _ := d.cfg.IncomingDirs()
 	safeTitle := sanitizeFilename(title, 80)
-	if err := os.MkdirAll(d.cfg.IncomingDir, 0755); err != nil {
+	if err := os.MkdirAll(incomingDir, 0755); err != nil {
 		return "", 0, fmt.Errorf("create incoming dir: %w", err)
 	}
 
@@ -465,7 +468,7 @@ func (d *DirectDownloader) downloadFileAttempt(client *http.Client, fileURL, tit
 		ext = ".pdf"
 	}
 
-	filePath := filepath.Join(d.cfg.IncomingDir, safeTitle+ext)
+	filePath := filepath.Join(incomingDir, safeTitle+ext)
 	f, err := os.Create(filePath)
 	if err != nil {
 		return "", 0, fmt.Errorf("create file: %w", err)
@@ -490,7 +493,7 @@ func (d *DirectDownloader) downloadFileAttempt(client *http.Client, fileURL, tit
 	if err != nil {
 		slog.Warn("failed to detect file type from content", "error", err, "path", filePath)
 	} else if actualExt != "" && actualExt != ext {
-		correctedPath := filepath.Join(d.cfg.IncomingDir, safeTitle+actualExt)
+		correctedPath := filepath.Join(incomingDir, safeTitle+actualExt)
 		if err := os.Rename(filePath, correctedPath); err == nil {
 			slog.Info("corrected file extension based on content", "title", title,
 				"from", ext, "to", actualExt)
@@ -828,7 +831,8 @@ type annasSearchCandidate struct {
 }
 
 func (a *annasSearchHelper) searchForTitle(ctx context.Context, title string) ([]annasSearchCandidate, error) {
-	baseURL := fmt.Sprintf("https://%s/search", a.cfg.AnnasArchiveDomain)
+	domain, _ := a.cfg.AnnasConfig()
+	baseURL := fmt.Sprintf("https://%s/search", domain)
 	req, err := http.NewRequestWithContext(ctx, "GET", baseURL, nil)
 	if err != nil {
 		return nil, err

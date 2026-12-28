@@ -41,18 +41,28 @@ func NormalizeImportMode(mode string) string {
 	}
 }
 
+// ResolveEffectiveImportMode computes the effective import mode from an
+// explicit importMode setting and removeTorrent flag.
+func ResolveEffectiveImportMode(importMode string, removeTorrent bool) string {
+	if mode := NormalizeImportMode(importMode); mode != ImportModeAuto {
+		return mode
+	}
+	if !removeTorrent {
+		return ImportModeHardlink
+	}
+	return ImportModeMove
+}
+
 // EffectiveImportMode is the mode imports actually run in. An explicit
 // IMPORT_MODE always wins; otherwise the mode follows the one setting whose
 // whole purpose is seeding, so keeping torrents is enough on its own to keep
 // them seedable.
 func (c *Config) EffectiveImportMode() string {
-	if mode := NormalizeImportMode(c.ImportMode); mode != ImportModeAuto {
-		return mode
-	}
-	if !c.RemoveTorrentAfterImport {
-		return ImportModeHardlink
-	}
-	return ImportModeMove
+	c.mu.RLock()
+	importMode := c.ImportMode
+	removeTorrent := c.RemoveTorrentAfterImport
+	c.mu.RUnlock()
+	return ResolveEffectiveImportMode(importMode, removeTorrent)
 }
 
 // ImportModeKeepsPayload reports whether mode leaves the downloaded payload in

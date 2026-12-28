@@ -24,6 +24,7 @@ import (
 type Watcher struct {
 	cfg       *config.Config
 	db        *db.DB
+	torrentMu sync.RWMutex
 	torrent   TorrentClient
 	sab       *SABnzbdClient
 	organizer *organize.Organizer
@@ -51,15 +52,27 @@ func NewWatcher(cfg *config.Config, database *db.DB, torrent TorrentClient, sab 
 	}
 }
 
+// SetTorrentClient updates the active torrent client watched for completions.
+func (w *Watcher) SetTorrentClient(tc TorrentClient) {
+	w.torrentMu.Lock()
+	w.torrent = tc
+	w.torrentMu.Unlock()
+}
+
+func (w *Watcher) activeTorrent() TorrentClient {
+	w.torrentMu.RLock()
+	tc := w.torrent
+	w.torrentMu.RUnlock()
+	return tc
+}
+
 // Start begins the background watcher loop. It blocks until ctx is cancelled.
+// The loop stays alive even when no torrent client or SABnzbd is configured at
+// startup so clients configured later via the settings UI are picked up without
+// restarting.
 func (w *Watcher) Start(ctx context.Context) {
 	watchNZB := w.sab != nil && w.cfg.HasSABnzbd()
-	if w.torrent == nil && !watchNZB {
-		slog.Info("download watcher disabled (no torrent client or SABnzbd configured)")
-		return
-	}
-
-	slog.Info("download completion watcher started", "torrent", w.torrent != nil, "sabnzbd", watchNZB, "interval", "30s")
+	slog.Info("download completion watcher started", "torrent", w.activeTorrent() != nil, "sabnzbd", watchNZB, "interval", "30s")
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
@@ -78,15 +91,15 @@ func (w *Watcher) Start(ctx context.Context) {
 }
 
 func (w *Watcher) poll() {
-	if w.torrent != nil {
-		w.checkCompleted()
+	if tc := w.activeTorrent(); tc != nil {
+		w.checkCompleted(tc)
 	}
 	if w.sab != nil && w.cfg.HasSABnzbd() {
 		w.checkCompletedNZB()
 	}
 }
 
-func (w *Watcher) checkCompleted() {
+func (w *Watcher) checkCompleted(tc TorrentClient) {
 	categories := []struct {
 		name      string
 		mediaType string
@@ -97,7 +110,7 @@ func (w *Watcher) checkCompleted() {
 	}
 
 	for _, cat := range categories {
-		torrents, err := w.torrent.GetTorrents(cat.name)
+		torrents, err := tc.GetTorrents(cat.name)
 		if err != nil {
 			continue
 		}
@@ -115,7 +128,7 @@ func (w *Watcher) checkCompleted() {
 				continue
 			}
 
-			go w.importTorrent(t, cat.mediaType)
+			go w.importTorrentWithClient(tc, t, cat.mediaType)
 		}
 	}
 }
@@ -135,11 +148,15 @@ func readyForImport(t TorrentInfo) bool {
 }
 
 func (w *Watcher) importTorrent(t TorrentInfo, mediaType string) {
+	w.importTorrentWithClient(w.activeTorrent(), t, mediaType)
+}
+
+func (w *Watcher) importTorrentWithClient(tc TorrentClient, t TorrentInfo, mediaType string) {
 	defer w.processing.Delete(t.Hash)
 
 	slog.Debug("processing completed torrent", "name", t.Name, "hash", t.Hash, "type", mediaType)
 
-	savePath := w.resolveLocalPath(t, mediaType)
+	savePath := w.resolveLocalPathWithClient(tc, t, mediaType)
 
 	var importErr error
 	if _, err := os.Stat(savePath); err != nil {
@@ -173,7 +190,10 @@ func (w *Watcher) importTorrent(t TorrentInfo, mediaType string) {
 	// remove; set REMOVE_TORRENT_AFTER_IMPORT=false to keep the torrent — which
 	// only keeps it *seeding* when IMPORT_MODE also leaves the payload in place.
 	keepsPayload := w.organizer != nil && w.organizer.KeepsPayload()
-	if w.cfg.RemoveTorrentAfterImport {
+	w.cfg.RLock()
+	removeAfterImport := w.cfg.RemoveTorrentAfterImport
+	w.cfg.RUnlock()
+	if removeAfterImport {
 		// In move mode the payload is already gone, so there is nothing to
 		// delete. In hardlink/copy mode it is still sitting in the download
 		// folder: delete it with the torrent, but only once every file is
@@ -181,10 +201,15 @@ func (w *Watcher) importTorrent(t TorrentInfo, mediaType string) {
 		// the data, so the library entry survives. If any file failed to
 		// organize, the download folder still holds the only copy.
 		deleteFiles := keepsPayload && inLibrary
-		if err := w.torrent.DeleteTorrent(t.Hash, deleteFiles); err != nil {
-			slog.Warn("failed to remove torrent after import", "hash", t.Hash, "error", err)
-		} else {
-			slog.Info("removed completed torrent", "name", t.Name, "deleted_files", deleteFiles)
+		if tc == nil {
+			tc = w.activeTorrent()
+		}
+		if tc != nil {
+			if err := tc.DeleteTorrent(t.Hash, deleteFiles); err != nil {
+				slog.Warn("failed to remove torrent after import", "hash", t.Hash, "error", err)
+			} else {
+				slog.Info("removed completed torrent", "name", t.Name, "deleted_files", deleteFiles)
+			}
 		}
 	} else if keepsPayload {
 		slog.Info("torrent left seeding after import", "name", t.Name, "hash", t.Hash,
@@ -315,17 +340,24 @@ func (w *Watcher) resolveNZBPath(slot SABnzbdHistorySlot, mediaType string) stri
 // to be looked up in the wrong place and could lead to ebooks being
 // misrouted if paths overlapped.
 func (w *Watcher) resolveLocalPath(t TorrentInfo, mediaType string) string {
+	return w.resolveLocalPathWithClient(w.activeTorrent(), t, mediaType)
+}
+
+func (w *Watcher) resolveLocalPathWithClient(tc TorrentClient, t TorrentInfo, mediaType string) string {
 	var rootName string
 
 	if t.ContentPath != "" {
 		return w.resolveContentPath(t, mediaType)
 	}
 
-	// Fetch files from qBittorrent to find the actual root folder/file.
+	// Fetch files from the torrent client to find the actual root folder/file.
 	var files []TorrentFile
 	var err error
-	if w.torrent != nil {
-		files, err = w.torrent.GetTorrentFiles(t.Hash)
+	if tc == nil {
+		tc = w.activeTorrent()
+	}
+	if tc != nil {
+		files, err = tc.GetTorrentFiles(t.Hash)
 	}
 	if err == nil && len(files) > 0 {
 		var firstPart string
@@ -354,6 +386,8 @@ func (w *Watcher) resolveLocalPath(t TorrentInfo, mediaType string) string {
 }
 
 func (w *Watcher) incomingDirForMedia(mediaType string) string {
+	w.cfg.RLock()
+	defer w.cfg.RUnlock()
 	switch mediaType {
 	case "ebook":
 		return w.cfg.IncomingDir

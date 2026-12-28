@@ -34,6 +34,11 @@ func (s *Server) handleGetQualityProfiles(w http.ResponseWriter, r *http.Request
 // and the global upgrade switches. The ebook/audiobook keys predate
 // per-media-type profiles and are kept for compatibility.
 func (s *Server) handleGetDefaultQualityProfile(w http.ResponseWriter, _ *http.Request) {
+	s.cfg.RLock()
+	autoUpgrade := s.cfg.AutoUpgradeEnabled
+	keepOld := s.cfg.UpgradeKeepOldFiles
+	s.cfg.RUnlock()
+
 	resp := map[string]interface{}{
 		"ebook": map[string]interface{}{
 			"name":           "Default Ebook",
@@ -43,8 +48,8 @@ func (s *Server) handleGetDefaultQualityProfile(w http.ResponseWriter, _ *http.R
 			"name":           "Default Audiobook",
 			"format_ranking": defaultAudiobookRanking,
 		},
-		"auto_upgrade_enabled":   s.cfg.AutoUpgradeEnabled,
-		"upgrade_keep_old_files": s.cfg.UpgradeKeepOldFiles,
+		"auto_upgrade_enabled":   autoUpgrade,
+		"upgrade_keep_old_files": keepOld,
 	}
 	defaults := map[string]interface{}{}
 	for _, mt := range []string{"ebook", "audiobook", "manga"} {

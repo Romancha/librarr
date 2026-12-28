@@ -19,11 +19,16 @@ func (s *Server) handleListMonitoredAuthors(w http.ResponseWriter, r *http.Reque
 	if authors == nil {
 		authors = []db.MonitoredAuthor{}
 	}
+	s.cfg.RLock()
+	enabled := s.cfg.AuthorMonitorEnabled
+	autoAddDefault := s.cfg.AuthorMonitorAutoAdd
+	s.cfg.RUnlock()
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"success":  true,
 		"authors":  authors,
-		"enabled":  s.cfg.AuthorMonitorEnabled,
-		"auto_add": s.cfg.AuthorMonitorAutoAdd,
+		"enabled":  enabled,
+		"auto_add": autoAddDefault,
 	})
 }
 
@@ -51,13 +56,16 @@ func (s *Server) handleAddMonitoredAuthor(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
+	s.cfg.RLock()
+	defaultInterval := s.cfg.AuthorCheckIntervalDays
+	autoAdd := s.cfg.AuthorMonitorAutoAdd
+	s.cfg.RUnlock()
 	if req.CheckIntervalDays <= 0 {
-		req.CheckIntervalDays = s.cfg.AuthorCheckIntervalDays
+		req.CheckIntervalDays = defaultInterval
 		if req.CheckIntervalDays <= 0 {
 			req.CheckIntervalDays = 7
 		}
 	}
-	autoAdd := s.cfg.AuthorMonitorAutoAdd
 	if req.AutoAdd != nil {
 		autoAdd = *req.AutoAdd
 	}

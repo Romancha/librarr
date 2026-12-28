@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/JeremiahM37/librarr/internal/config"
@@ -35,6 +36,7 @@ type Server struct {
 	db             *db.DB
 	searchMgr      *search.Manager
 	downloadMgr    *download.Manager
+	watcher        *download.Watcher
 	qb             *download.QBittorrentClient
 	transmission   *download.TransmissionClient
 	rtorrent       *download.RTorrentClient
@@ -56,6 +58,7 @@ type Server struct {
 	coverResolver  *metadata.CoverResolver
 	coverStore     *covers.Store
 	linkSync       *links.Syncer
+	settingsMu     sync.Mutex
 }
 
 // NewServer creates the HTTP API server.
@@ -203,13 +206,24 @@ const (
 // looked up.
 var coverMediaTypes = []string{"ebook", "audiobook"}
 
+// SetWatcher attaches the download watcher so live settings updates can switch
+// its active torrent client without a restart.
+func (s *Server) SetWatcher(w *download.Watcher) {
+	s.watcher = w
+}
+
 // StartScheduler starts the background scheduler loop.
 func (s *Server) StartScheduler(ctx context.Context) {
+	s.cfg.RLock()
+	authorMonitorEnabled := s.cfg.AuthorMonitorEnabled
+	wishlistCleanupEnabled := s.cfg.WishlistCleanupEnabled
+	s.cfg.RUnlock()
+
 	// Start author monitor in a separate goroutine.
-	if s.authorMonitor != nil && s.cfg.AuthorMonitorEnabled {
+	if s.authorMonitor != nil && authorMonitorEnabled {
 		go s.runAuthorMonitorLoop(ctx)
 	}
-	if s.wishlistClean != nil && s.cfg.WishlistCleanupEnabled {
+	if s.wishlistClean != nil && wishlistCleanupEnabled {
 		go s.wishlistClean.Start(ctx)
 	}
 	if s.coverJob != nil {
@@ -229,7 +243,11 @@ func (s *Server) StartScheduler(ctx context.Context) {
 
 // runAuthorMonitorLoop runs the author monitor on its configured interval.
 func (s *Server) runAuthorMonitorLoop(ctx context.Context) {
-	interval := time.Duration(s.cfg.AuthorCheckIntervalDays) * 24 * time.Hour
+	s.cfg.RLock()
+	checkDays := s.cfg.AuthorCheckIntervalDays
+	s.cfg.RUnlock()
+
+	interval := time.Duration(checkDays) * 24 * time.Hour
 	if interval < time.Hour {
 		interval = 7 * 24 * time.Hour
 	}
@@ -599,12 +617,15 @@ func (s *Server) imgSrcDirective() string {
 	if s.cfg == nil {
 		return strings.Join(sources, " ")
 	}
-	seen := map[string]bool{}
-	for _, raw := range []string{
+	s.cfg.RLock()
+	urls := []string{
 		s.cfg.ABSURL, s.cfg.ABSPublicURL,
 		s.cfg.KavitaURL, s.cfg.KavitaPublicURL,
 		s.cfg.CalibreURL, s.cfg.KomgaURL,
-	} {
+	}
+	s.cfg.RUnlock()
+	seen := map[string]bool{}
+	for _, raw := range urls {
 		origin := httpOrigin(raw)
 		// https origins are already covered by the blanket https: source.
 		if origin == "" || seen[origin] || strings.HasPrefix(origin, "https://") {

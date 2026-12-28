@@ -175,7 +175,13 @@ func retireSuperseded(database *db.DB, organizer *organize.Organizer, cfg *confi
 	detail := "Upgraded " + strings.ToUpper(old.FileFormat) + " → " + strings.ToUpper(newFormat)
 	_ = database.RecordWishlistSearch(wantedID, "upgraded "+strings.ToUpper(old.FileFormat)+" → "+strings.ToUpper(newFormat))
 
-	if cfg != nil && cfg.UpgradeKeepOldFiles {
+	keepOld := false
+	if cfg != nil {
+		cfg.RLock()
+		keepOld = cfg.UpgradeKeepOldFiles
+		cfg.RUnlock()
+	}
+	if keepOld {
 		slog.Info("wanted: upgrade complete, keeping superseded file", "wanted_id", wantedID, "old_path", old.FilePath, "new_path", newPath)
 		_ = database.LogEvent("wanted_upgraded", old.Title, detail+" (old file kept)", newID, "")
 		return

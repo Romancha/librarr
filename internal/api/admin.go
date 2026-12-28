@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"runtime"
 	"time"
+
+	"github.com/JeremiahM37/librarr/internal/netutil"
 )
 
 // startTime is declared in health.go
@@ -284,19 +286,29 @@ func diagnoseHealthCheck(service string, result map[string]interface{}) map[stri
 func (s *Server) handleAdminHealth(w http.ResponseWriter, _ *http.Request) {
 	checks := make([]map[string]interface{}, 0)
 
-	healthClient := &http.Client{Timeout: 10 * time.Second}
+	healthClient := netutil.NewIntegrationHTTPClient(10 * time.Second)
 	is200 := func(code int) bool { return code == 200 }
 
 	// Prowlarr.
-	if s.cfg.HasProwlarr() {
+	if prowlarrURL, prowlarrKey := s.cfg.ProwlarrConfig(); prowlarrURL != "" && prowlarrKey != "" {
 		checks = append(checks, httpHealthCheck(healthClient, "prowlarr",
-			s.cfg.ProwlarrURL+"/api/v1/health",
-			map[string]string{"X-Api-Key": s.cfg.ProwlarrAPIKey}, is200))
+			prowlarrURL+"/api/v1/health",
+			map[string]string{"X-Api-Key": prowlarrKey}, is200))
 	}
 
 	// qBittorrent.
-	if s.cfg.HasQBittorrent() {
+	if s.cfg.HasQBittorrent() && s.qb != nil {
 		checks = append(checks, diagnoseHealthCheck("qbittorrent", s.qb.Diagnose()))
+	}
+
+	// Transmission.
+	if s.cfg.HasTransmission() && s.transmission != nil {
+		checks = append(checks, diagnoseHealthCheck("transmission", s.transmission.Diagnose()))
+	}
+
+	// rTorrent.
+	if s.cfg.HasRTorrent() && s.rtorrent != nil {
+		checks = append(checks, diagnoseHealthCheck("rtorrent", s.rtorrent.Diagnose()))
 	}
 
 	// SABnzbd.
@@ -305,22 +317,22 @@ func (s *Server) handleAdminHealth(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	// Audiobookshelf.
-	if s.cfg.HasAudiobookshelf() {
+	if absURL, absToken, _, _, _ := s.cfg.ABSConfig(); absURL != "" && absToken != "" {
 		checks = append(checks, httpHealthCheck(healthClient, "audiobookshelf",
-			s.cfg.ABSURL+"/api/libraries",
-			map[string]string{"Authorization": "Bearer " + s.cfg.ABSToken}, is200))
+			absURL+"/api/libraries",
+			map[string]string{"Authorization": "Bearer " + absToken}, is200))
 	}
 
 	// Kavita.
-	if s.cfg.HasKavita() {
+	if kavitaURL, kavitaUser, kavitaPass, kavitaAPIKey, _, _, _ := s.cfg.KavitaConfig(); kavitaURL != "" && (kavitaAPIKey != "" || (kavitaUser != "" && kavitaPass != "")) {
 		checks = append(checks, httpHealthCheck(healthClient, "kavita",
-			s.cfg.KavitaURL+"/api/health", nil, is200))
+			kavitaURL+"/api/health", nil, is200))
 	}
 
 	// Calibre.
-	if s.cfg.HasCalibre() && s.cfg.CalibreURL != "" {
+	if calibreURL, calibrePath := s.cfg.CalibreConfig(); calibrePath != "" && calibreURL != "" {
 		checks = append(checks, httpHealthCheck(healthClient, "calibre",
-			s.cfg.CalibreURL, nil, func(code int) bool { return code < 400 }))
+			calibreURL, nil, func(code int) bool { return code < 400 }))
 	}
 
 	allOK := true

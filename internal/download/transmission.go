@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/JeremiahM37/librarr/internal/config"
+	"github.com/JeremiahM37/librarr/internal/netutil"
 )
 
 // TransmissionClient wraps the Transmission RPC API and satisfies TorrentClient.
@@ -23,24 +24,32 @@ import (
 // the qBittorrent-style category mapped onto a Transmission label, so listing
 // and clearing never touch the user's other torrents.
 type TransmissionClient struct {
-	cfg       *config.Config
-	client    *http.Client
-	mu        sync.Mutex
-	sessionID string
+	cfg        *config.Config
+	client     *http.Client
+	mu         sync.Mutex
+	sessionID  string
+	sessionURL string
 }
 
 // NewTransmissionClient creates a new Transmission RPC client.
 func NewTransmissionClient(cfg *config.Config) *TransmissionClient {
 	return &TransmissionClient{
-		cfg: cfg,
-		client: &http.Client{
-			Timeout: 15 * time.Second,
-		},
+		cfg:    cfg,
+		client: netutil.NewIntegrationHTTPClient(15 * time.Second),
 	}
 }
 
 // Name identifies this client in logs and the TorrentClient interface.
 func (t *TransmissionClient) Name() string { return "transmission" }
+
+// ResetSession clears the cached CSRF session ID so updated URL or
+// credentials take effect immediately.
+func (t *TransmissionClient) ResetSession() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sessionID = ""
+	t.sessionURL = ""
+}
 
 // transmissionRequest is the RPC request format.
 type transmissionRequest struct {
@@ -231,7 +240,7 @@ func (t *TransmissionClient) Diagnose() map[string]interface{} {
 	resp, err := t.call("session-get", nil)
 	t.mu.Unlock()
 	if err != nil {
-		return map[string]interface{}{"success": false, "error": err.Error()}
+		return map[string]interface{}{"success": false, "error": netutil.SanitizeSensitiveText(err.Error())}
 	}
 	if resp.Result != "success" {
 		return map[string]interface{}{"success": false, "error": resp.Result}
@@ -253,8 +262,16 @@ func (t *TransmissionClient) call(method string, args map[string]interface{}) (*
 		return nil, err
 	}
 
-	url := fmt.Sprintf("%s/transmission/rpc", t.cfg.TransmissionURL)
-	resp, err := t.doRequest(url, body)
+	trURL, trUser, trPass := t.cfg.TransmissionConfig()
+	if trURL == "" {
+		return nil, fmt.Errorf("transmission not configured")
+	}
+	if t.sessionURL != trURL {
+		t.sessionID = ""
+		t.sessionURL = ""
+	}
+	rpcURL := fmt.Sprintf("%s/transmission/rpc", trURL)
+	resp, err := t.doRequest(rpcURL, trUser, trPass, body)
 	if err != nil {
 		return nil, err
 	}
@@ -263,11 +280,13 @@ func (t *TransmissionClient) call(method string, args map[string]interface{}) (*
 	// hands back on the first request. Cache it and replay once.
 	if resp.StatusCode == http.StatusConflict {
 		t.sessionID = resp.Header.Get("X-Transmission-Session-Id")
+		t.sessionURL = trURL
 		resp.Body.Close()
 		if t.sessionID == "" {
+			t.sessionURL = ""
 			return nil, fmt.Errorf("transmission: 409 but no session ID header")
 		}
-		resp, err = t.doRequest(url, body)
+		resp, err = t.doRequest(rpcURL, trUser, trPass, body)
 		if err != nil {
 			return nil, err
 		}
@@ -293,8 +312,8 @@ func (t *TransmissionClient) call(method string, args map[string]interface{}) (*
 	return &trResp, nil
 }
 
-func (t *TransmissionClient) doRequest(url string, body []byte) (*http.Response, error) {
-	req, err := http.NewRequest("POST", url, bytes.NewReader(body))
+func (t *TransmissionClient) doRequest(rpcURL, user, pass string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequest("POST", rpcURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -302,8 +321,8 @@ func (t *TransmissionClient) doRequest(url string, body []byte) (*http.Response,
 	if t.sessionID != "" {
 		req.Header.Set("X-Transmission-Session-Id", t.sessionID)
 	}
-	if t.cfg.TransmissionUser != "" {
-		req.SetBasicAuth(t.cfg.TransmissionUser, t.cfg.TransmissionPass)
+	if user != "" {
+		req.SetBasicAuth(user, pass)
 	}
 	return t.client.Do(req)
 }

@@ -132,17 +132,25 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 
 // Start begins the scheduling loop. It blocks until ctx is cancelled.
 func (s *Scheduler) Start(ctx context.Context) {
-	if !s.cfg.SchedulerEnabled {
+	s.cfg.RLock()
+	enabled := s.cfg.SchedulerEnabled
+	intervalHours := s.cfg.SchedulerIntervalHours
+	autoDownload := s.cfg.SchedulerAutoDownload
+	minScore := s.cfg.SchedulerMinScore
+	autoUpgrade := s.cfg.AutoUpgradeEnabled
+	s.cfg.RUnlock()
+
+	if !enabled {
 		slog.Info("scheduler disabled")
 		return
 	}
 
-	interval := time.Duration(s.cfg.SchedulerIntervalHours) * time.Hour
+	interval := time.Duration(intervalHours) * time.Hour
 	if interval < time.Hour {
 		interval = 24 * time.Hour
 	}
 
-	slog.Info("scheduler started", "interval", interval, "auto_download", s.cfg.SchedulerAutoDownload, "min_score", s.cfg.SchedulerMinScore, "auto_upgrade", s.cfg.AutoUpgradeEnabled)
+	slog.Info("scheduler started", "interval", interval, "auto_download", autoDownload, "min_score", minScore, "auto_upgrade", autoUpgrade)
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -194,7 +202,10 @@ func (s *Scheduler) RunCtx(ctx context.Context) RunStats {
 	}
 	stats.Scanned = len(wishlist)
 
+	s.cfg.RLock()
 	delay := time.Duration(s.cfg.SchedulerItemDelaySeconds) * time.Second
+	autoDownload := s.cfg.SchedulerAutoDownload
+	s.cfg.RUnlock()
 	searchedAny := false
 	for _, item := range wishlist {
 		if ctx.Err() != nil {
@@ -206,7 +217,7 @@ func (s *Scheduler) RunCtx(ctx context.Context) RunStats {
 				break
 			}
 		}
-		outcome := s.processItem(ctx, item, !s.cfg.SchedulerAutoDownload)
+		outcome := s.processItem(ctx, item, !autoDownload)
 		switch outcome.Action {
 		case "skipped":
 			stats.Skipped++
@@ -304,7 +315,10 @@ func (s *Scheduler) skipReason(item models.WishlistItem) string {
 		return ""
 	}
 	profile := s.db.ResolveQualityProfile(item.QualityProfileID, item.MediaType).Profile()
-	if !s.cfg.AutoUpgradeEnabled {
+	s.cfg.RLock()
+	autoUpgrade := s.cfg.AutoUpgradeEnabled
+	s.cfg.RUnlock()
+	if !autoUpgrade {
 		return "has " + strings.ToUpper(item.CurrentFormat) + "; upgrades are disabled"
 	}
 	if !profile.UpgradesAllowed {
@@ -352,13 +366,18 @@ func (s *Scheduler) SearchItem(ctx context.Context, wantedID int64, dryRun bool)
 }
 
 func (s *Scheduler) processItem(ctx context.Context, item models.WishlistItem, dryRun bool) ItemOutcome {
+	s.cfg.RLock()
+	autoUpgrade := s.cfg.AutoUpgradeEnabled
+	minScore := s.cfg.SchedulerMinScore
+	s.cfg.RUnlock()
+
 	profileRec := s.db.ResolveQualityProfile(item.QualityProfileID, item.MediaType)
 	profile := profileRec.Profile()
 	out := ItemOutcome{
 		WantedID: item.ID,
 		Title:    item.Title,
 		At:       s.now().Format(time.RFC3339),
-		State:    quality.State(profile, item.Monitored, item.ActiveJobID != "", item.LibraryItemID != 0, item.CurrentFormat, s.cfg.AutoUpgradeEnabled),
+		State:    quality.State(profile, item.Monitored, item.ActiveJobID != "", item.LibraryItemID != 0, item.CurrentFormat, autoUpgrade),
 	}
 	if reason := s.skipReason(item); reason != "" {
 		out.Action = "skipped"
@@ -396,7 +415,7 @@ func (s *Scheduler) processItem(ctx context.Context, item models.WishlistItem, d
 	var below, blocked int
 	var rejected []string
 	for i, r := range results {
-		if r.Score < float64(s.cfg.SchedulerMinScore) {
+		if r.Score < float64(minScore) {
 			below++
 			continue
 		}
@@ -425,7 +444,7 @@ func (s *Scheduler) processItem(ctx context.Context, item models.WishlistItem, d
 	}
 	if best == nil {
 		out.Action = "searched"
-		out.Reason = summariseRejection(len(results), below, blocked, rejected, decisions, s.cfg.SchedulerMinScore)
+		out.Reason = summariseRejection(len(results), below, blocked, rejected, decisions, minScore)
 		s.record(item.ID, out)
 		return out
 	}
@@ -626,17 +645,27 @@ func (s *Scheduler) remember(out ItemOutcome) {
 
 // Status returns the current scheduler status.
 func (s *Scheduler) Status() map[string]interface{} {
+	s.cfg.RLock()
+	enabled := s.cfg.SchedulerEnabled
+	intervalHours := s.cfg.SchedulerIntervalHours
+	autoDownload := s.cfg.SchedulerAutoDownload
+	minScore := s.cfg.SchedulerMinScore
+	itemDelaySeconds := s.cfg.SchedulerItemDelaySeconds
+	autoUpgrade := s.cfg.AutoUpgradeEnabled
+	keepOldFiles := s.cfg.UpgradeKeepOldFiles
+	s.cfg.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	status := map[string]interface{}{
-		"enabled":            s.cfg.SchedulerEnabled,
-		"interval_hours":     s.cfg.SchedulerIntervalHours,
-		"auto_download":      s.cfg.SchedulerAutoDownload,
-		"min_score":          s.cfg.SchedulerMinScore,
-		"item_delay_seconds": s.cfg.SchedulerItemDelaySeconds,
-		"auto_upgrade":       s.cfg.AutoUpgradeEnabled,
-		"keep_old_files":     s.cfg.UpgradeKeepOldFiles,
+		"enabled":            enabled,
+		"interval_hours":     intervalHours,
+		"auto_download":      autoDownload,
+		"min_score":          minScore,
+		"item_delay_seconds": itemDelaySeconds,
+		"auto_upgrade":       autoUpgrade,
+		"keep_old_files":     keepOldFiles,
 		"running":            s.running,
 		"items_found":        s.itemsFound,
 	}

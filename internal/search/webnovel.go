@@ -25,9 +25,13 @@ func NewWebNovel(cfg *config.Config, client *http.Client) *WebNovel {
 	return &WebNovel{cfg: cfg, client: client}
 }
 
-func (w *WebNovel) Name() string         { return "webnovel" }
-func (w *WebNovel) Label() string        { return "Web Novels" }
-func (w *WebNovel) Enabled() bool        { return w.cfg.WebNovelEnabled }
+func (w *WebNovel) Name() string  { return "webnovel" }
+func (w *WebNovel) Label() string { return "Web Novels" }
+func (w *WebNovel) Enabled() bool {
+	w.cfg.RLock()
+	defer w.cfg.RUnlock()
+	return w.cfg.WebNovelEnabled
+}
 func (w *WebNovel) SearchTab() string    { return "main" }
 func (w *WebNovel) DownloadType() string { return "direct" }
 

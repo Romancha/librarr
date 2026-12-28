@@ -64,7 +64,8 @@ func (lt *LibraryTargets) ImportEbook(filePath, title, author string) {
 	lt.scanABSEbookLibrary()
 	// Issue #98: ebooks landing in a Kavita library folder stayed invisible
 	// until someone scanned by hand — only manga ever asked Kavita to look.
-	lt.scanKavita(lt.cfg.KavitaEbookLibraryID)
+	_, _, _, _, kavitaEbookLibID, _, _ := lt.cfg.KavitaConfig()
+	lt.scanKavita(kavitaEbookLibID)
 	lt.imported()
 }
 
@@ -78,7 +79,8 @@ func (lt *LibraryTargets) ImportAudiobook() {
 // is the only place manga is copied to them. filePath may be a directory.
 func (lt *LibraryTargets) ImportManga(filePath, seriesTitle string) {
 	lt.copyToKavitaManga(filePath, seriesTitle)
-	lt.scanKavita(lt.cfg.KavitaMangaLibraryID)
+	_, _, _, _, _, kavitaMangaLibID, _ := lt.cfg.KavitaConfig()
+	lt.scanKavita(kavitaMangaLibID)
 	lt.copyToKomga(filePath, seriesTitle)
 	lt.scanKomga()
 	lt.imported()
@@ -86,14 +88,15 @@ func (lt *LibraryTargets) ImportManga(filePath, seriesTitle string) {
 
 // copyToCalibre copies an ebook to the Calibre library directory.
 func (lt *LibraryTargets) copyToCalibre(filePath, title, author string) {
-	if !lt.cfg.HasCalibre() {
+	_, calibrePath := lt.cfg.CalibreConfig()
+	if calibrePath == "" {
 		return
 	}
 	if author == "" {
 		author = "Unknown"
 	}
 
-	destDir := filepath.Join(lt.cfg.CalibreLibraryPath, sanitizePath(author, 80), sanitizePath(title, 80))
+	destDir := filepath.Join(calibrePath, sanitizePath(author, 80), sanitizePath(title, 80))
 	if err := os.MkdirAll(destDir, 0755); err != nil {
 		slog.Error("create calibre dir failed", "error", err)
 		return
@@ -109,14 +112,17 @@ func (lt *LibraryTargets) copyToCalibre(filePath, title, author string) {
 
 // copyToKavitaEbook copies an ebook to the Kavita ebook library.
 func (lt *LibraryTargets) copyToKavitaEbook(filePath, title, author string) {
-	if lt.cfg.KavitaLibraryPath == "" {
+	lt.cfg.RLock()
+	kavitaLibPath := lt.cfg.KavitaLibraryPath
+	lt.cfg.RUnlock()
+	if kavitaLibPath == "" {
 		return
 	}
 	if author == "" {
 		author = "Unknown"
 	}
 
-	destDir, err := joinUnder(lt.cfg.KavitaLibraryPath, filepath.Join(sanitizePath(author, 80), sanitizePath(title, 80)))
+	destDir, err := joinUnder(kavitaLibPath, filepath.Join(sanitizePath(author, 80), sanitizePath(title, 80)))
 	if err != nil {
 		slog.Error("kavita ebook path rejected", "error", err)
 		return
@@ -136,12 +142,15 @@ func (lt *LibraryTargets) copyToKavitaEbook(filePath, title, author string) {
 
 // copyToKavitaManga copies manga to the Kavita manga library.
 func (lt *LibraryTargets) copyToKavitaManga(filePath, seriesTitle string) {
-	if lt.cfg.KavitaMangaLibraryPath == "" {
+	lt.cfg.RLock()
+	kavitaMangaPath := lt.cfg.KavitaMangaLibraryPath
+	lt.cfg.RUnlock()
+	if kavitaMangaPath == "" {
 		return
 	}
 
 	// The same series folder OrganizeManga uses, so volumes stay together.
-	destDir, err := joinUnder(lt.cfg.KavitaMangaLibraryPath, cleanSeriesTitle(seriesTitle))
+	destDir, err := joinUnder(kavitaMangaPath, cleanSeriesTitle(seriesTitle))
 	if err != nil {
 		slog.Error("kavita manga path rejected", "error", err)
 		return
@@ -176,35 +185,37 @@ func (lt *LibraryTargets) copyToKavitaManga(filePath, seriesTitle string) {
 
 // scanABSAudiobookLibrary triggers an Audiobookshelf audiobook library scan.
 func (lt *LibraryTargets) scanABSAudiobookLibrary() {
-	if !lt.cfg.HasAudiobookshelf() || lt.cfg.ABSLibraryID == "" {
+	absURL, absToken, absLibID, _, _ := lt.cfg.ABSConfig()
+	if absURL == "" || absToken == "" || absLibID == "" {
 		return
 	}
-	lt.absLibraryScan(lt.cfg.ABSLibraryID)
+	lt.absLibraryScan(absURL, absToken, absLibID)
 }
 
 // scanABSEbookLibrary triggers an Audiobookshelf ebook library scan.
 func (lt *LibraryTargets) scanABSEbookLibrary() {
-	if !lt.cfg.HasAudiobookshelf() || lt.cfg.ABSEbookLibraryID == "" {
+	absURL, absToken, _, absEbookLibID, _ := lt.cfg.ABSConfig()
+	if absURL == "" || absToken == "" || absEbookLibID == "" {
 		return
 	}
-	lt.absLibraryScan(lt.cfg.ABSEbookLibraryID)
+	lt.absLibraryScan(absURL, absToken, absEbookLibID)
 }
 
-func (lt *LibraryTargets) absLibraryScan(libraryID string) {
-	url := fmt.Sprintf("%s/api/libraries/%s/scan", lt.cfg.ABSURL, libraryID)
+func (lt *LibraryTargets) absLibraryScan(absURL, absToken, libraryID string) {
+	url := fmt.Sprintf("%s/api/libraries/%s/scan", absURL, libraryID)
 	req, err := http.NewRequest("POST", url, nil)
 	if err != nil {
 		slog.Error("abs scan request creation failed", "error", err)
 		return
 	}
-	req.Header.Set("Authorization", "Bearer "+lt.cfg.ABSToken)
+	req.Header.Set("Authorization", "Bearer "+absToken)
 
 	resp, err := lt.client.Do(req)
 	if err != nil {
 		// Include the configured base URL: the most common cause of a
 		// failure here is a malformed ABS_URL, and the bare net/http error
 		// ("unsupported protocol scheme") never says which URL it came from.
-		slog.Error("abs scan failed", "library_id", libraryID, "abs_url", lt.cfg.ABSURL, "error", err)
+		slog.Error("abs scan failed", "library_id", libraryID, "abs_url", absURL, "error", err)
 		return
 	}
 	defer resp.Body.Close()
@@ -223,20 +234,21 @@ func (lt *LibraryTargets) absLibraryScan(libraryID string) {
 // and answers HTTP 400 without one, so the old parameter-less call never
 // actually scanned anything.
 func (lt *LibraryTargets) scanKavita(libraryID string) {
-	if !lt.cfg.HasKavita() {
+	kavitaURL, kavitaUser, kavitaPass, kavitaAPIKey, _, _, _ := lt.cfg.KavitaConfig()
+	if kavitaURL == "" || (kavitaAPIKey == "" && (kavitaUser == "" || kavitaPass == "")) {
 		return
 	}
 
-	authorize, err := links.KavitaAuthorizer(context.Background(), lt.client, lt.cfg.KavitaURL, lt.cfg.KavitaAPIKey, lt.cfg.KavitaUser, lt.cfg.KavitaPass)
+	authorize, err := links.KavitaAuthorizer(context.Background(), lt.client, kavitaURL, kavitaAPIKey, kavitaUser, kavitaPass)
 	if err != nil {
 		slog.Error("kavita login failed", "error", err)
 		return
 	}
 
-	url := fmt.Sprintf("%s/api/Library/scan-all", lt.cfg.KavitaURL)
+	url := fmt.Sprintf("%s/api/Library/scan-all", kavitaURL)
 	if libraryID != "" {
 		url = fmt.Sprintf("%s/api/Library/scan?libraryId=%s&force=false",
-			lt.cfg.KavitaURL, neturl.QueryEscape(libraryID))
+			kavitaURL, neturl.QueryEscape(libraryID))
 	}
 
 	req, err := http.NewRequest("POST", url, nil)
@@ -248,7 +260,7 @@ func (lt *LibraryTargets) scanKavita(libraryID string) {
 
 	resp, err := lt.client.Do(req)
 	if err != nil {
-		slog.Error("kavita scan failed", "kavita_url", lt.cfg.KavitaURL, "error", err)
+		slog.Error("kavita scan failed", "kavita_url", kavitaURL, "error", err)
 		return
 	}
 	defer resp.Body.Close()
@@ -263,12 +275,13 @@ func (lt *LibraryTargets) scanKavita(libraryID string) {
 
 // copyToKomga copies a manga file to the Komga library path.
 func (lt *LibraryTargets) copyToKomga(filePath, seriesTitle string) {
-	if !lt.cfg.HasKomga() || lt.cfg.KomgaLibraryPath == "" {
+	komgaURL, komgaUser, komgaPass, _, komgaLibPath := lt.cfg.KomgaConfig()
+	if komgaURL == "" || komgaUser == "" || komgaPass == "" || komgaLibPath == "" {
 		return
 	}
 
 	safeTitle := sanitizePath(seriesTitle, 80)
-	destDir := filepath.Join(lt.cfg.KomgaLibraryPath, safeTitle)
+	destDir := filepath.Join(komgaLibPath, safeTitle)
 	if err := os.MkdirAll(destDir, 0755); err != nil {
 		slog.Error("create komga dir failed", "error", err)
 		return
@@ -284,17 +297,18 @@ func (lt *LibraryTargets) copyToKomga(filePath, seriesTitle string) {
 
 // scanKomga triggers a Komga library scan.
 func (lt *LibraryTargets) scanKomga() {
-	if !lt.cfg.HasKomga() || lt.cfg.KomgaLibraryID == "" {
+	komgaURL, komgaUser, komgaPass, komgaLibID, _ := lt.cfg.KomgaConfig()
+	if komgaURL == "" || komgaUser == "" || komgaPass == "" || komgaLibID == "" {
 		return
 	}
 
-	url := fmt.Sprintf("%s/api/v1/libraries/%s/scan", lt.cfg.KomgaURL, lt.cfg.KomgaLibraryID)
+	url := fmt.Sprintf("%s/api/v1/libraries/%s/scan", komgaURL, komgaLibID)
 	req, err := http.NewRequest("POST", url, nil)
 	if err != nil {
 		slog.Error("komga scan request creation failed", "error", err)
 		return
 	}
-	req.SetBasicAuth(lt.cfg.KomgaUser, lt.cfg.KomgaPass)
+	req.SetBasicAuth(komgaUser, komgaPass)
 
 	resp, err := lt.client.Do(req)
 	if err != nil {
@@ -313,18 +327,19 @@ func (lt *LibraryTargets) scanKomga() {
 
 // ABSAutoMatch triggers Audible metadata match for a library item.
 func (lt *LibraryTargets) ABSAutoMatch(itemID string) {
-	if !lt.cfg.HasAudiobookshelf() {
+	absURL, absToken, _, _, _ := lt.cfg.ABSConfig()
+	if absURL == "" || absToken == "" {
 		return
 	}
 
-	url := fmt.Sprintf("%s/api/items/%s/match", lt.cfg.ABSURL, itemID)
+	url := fmt.Sprintf("%s/api/items/%s/match", absURL, itemID)
 	payload, _ := json.Marshal(map[string]string{"provider": "audible"})
 	req, err := http.NewRequest("POST", url, bytes.NewReader(payload))
 	if err != nil {
 		slog.Error("abs match request creation failed", "error", err)
 		return
 	}
-	req.Header.Set("Authorization", "Bearer "+lt.cfg.ABSToken)
+	req.Header.Set("Authorization", "Bearer "+absToken)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := lt.client.Do(req)
@@ -342,16 +357,17 @@ func (lt *LibraryTargets) ABSAutoMatch(itemID string) {
 
 // ABSAutoMatchNewItems scans for new audiobook items and triggers Audible match.
 func (lt *LibraryTargets) ABSAutoMatchNewItems(knownIDs map[string]bool) {
-	if !lt.cfg.HasAudiobookshelf() || lt.cfg.ABSLibraryID == "" {
+	absURL, absToken, absLibID, _, _ := lt.cfg.ABSConfig()
+	if absURL == "" || absToken == "" || absLibID == "" {
 		return
 	}
 
-	url := fmt.Sprintf("%s/api/libraries/%s/items?limit=100", lt.cfg.ABSURL, lt.cfg.ABSLibraryID)
+	url := fmt.Sprintf("%s/api/libraries/%s/items?limit=100", absURL, absLibID)
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return
 	}
-	req.Header.Set("Authorization", "Bearer "+lt.cfg.ABSToken)
+	req.Header.Set("Authorization", "Bearer "+absToken)
 
 	resp, err := lt.client.Do(req)
 	if err != nil {
@@ -380,17 +396,18 @@ func (lt *LibraryTargets) ABSAutoMatchNewItems(knownIDs map[string]bool) {
 // ABSCleanupDuplicateEbooks checks for duplicate entries after ebook import.
 // Keeps the Calibre version and removes ABS-only duplicates.
 func (lt *LibraryTargets) ABSCleanupDuplicateEbooks(title string) {
-	if !lt.cfg.HasAudiobookshelf() || lt.cfg.ABSEbookLibraryID == "" {
+	absURL, absToken, _, absEbookLibID, _ := lt.cfg.ABSConfig()
+	if absURL == "" || absToken == "" || absEbookLibID == "" {
 		return
 	}
 
 	url := fmt.Sprintf("%s/api/libraries/%s/items?limit=100&filter=title=%s",
-		lt.cfg.ABSURL, lt.cfg.ABSEbookLibraryID, title)
+		absURL, absEbookLibID, title)
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return
 	}
-	req.Header.Set("Authorization", "Bearer "+lt.cfg.ABSToken)
+	req.Header.Set("Authorization", "Bearer "+absToken)
 
 	resp, err := lt.client.Do(req)
 	if err != nil {
@@ -420,9 +437,9 @@ func (lt *LibraryTargets) ABSCleanupDuplicateEbooks(title string) {
 
 	// Keep the first item, delete duplicates.
 	for i := 1; i < len(data.Results); i++ {
-		delURL := fmt.Sprintf("%s/api/items/%s", lt.cfg.ABSURL, data.Results[i].ID)
+		delURL := fmt.Sprintf("%s/api/items/%s", absURL, data.Results[i].ID)
 		delReq, _ := http.NewRequest("DELETE", delURL, nil)
-		delReq.Header.Set("Authorization", "Bearer "+lt.cfg.ABSToken)
+		delReq.Header.Set("Authorization", "Bearer "+absToken)
 		delResp, err := lt.client.Do(delReq)
 		if err == nil {
 			delResp.Body.Close()

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/JeremiahM37/librarr/internal/sources"
 )
@@ -252,15 +253,41 @@ type Config struct {
 	// cover look one up on Open Library. Off means no cover requests leave
 	// the server.
 	CoverLookupEnabled bool
+
+	// mu guards runtime mutations of integration/settings fields from
+	// POST /api/settings against concurrent reads by background workers and
+	// HTTP handlers.
+	mu sync.RWMutex
+	// envBaseline holds the normalized env-layer string values captured before
+	// settings.json overrides are applied, so clearing a UI field reverts to
+	// the env fallback immediately without restarting.
+	envBaseline map[string]string
 }
+
+// RLock acquires a read lock on runtime-updatable config fields.
+func (c *Config) RLock() { c.mu.RLock() }
+
+// RUnlock releases the read lock acquired by RLock.
+func (c *Config) RUnlock() { c.mu.RUnlock() }
+
+// Lock acquires a write lock on runtime-updatable config fields.
+func (c *Config) Lock() { c.mu.Lock() }
+
+// Unlock releases the write lock acquired by Lock.
+func (c *Config) Unlock() { c.mu.Unlock() }
 
 // Load reads configuration from environment variables with sensible defaults,
 // then applies overrides from the settings file (if present) so values saved
 // from the UI persist across restarts.
 func Load() *Config {
 	cfg := buildFromEnv()
+	cfg.AnnasArchiveDomain = sources.NormalizeDomain(cfg.AnnasArchiveDomain)
+	cfg.TorrentClient = NormalizeTorrentClient(cfg.TorrentClient)
+	cfg.normalizeServiceURLs()
+	cfg.captureEnvBaselineLocked()
 	cfg.applySettingsFileOverrides()
 	cfg.AnnasArchiveDomain = sources.NormalizeDomain(cfg.AnnasArchiveDomain)
+	cfg.TorrentClient = NormalizeTorrentClient(cfg.TorrentClient)
 	cfg.normalizeServiceURLs()
 	cfg.probeSettingsFileWritable()
 	return cfg
@@ -514,28 +541,42 @@ func (c *Config) HasOIDCProxyHeaders() bool {
 	return c.HasOIDC() && c.OIDCProxyHeaders
 }
 
+func (c *Config) hasQBittorrentLocked() bool {
+	return c.QBUrl != ""
+}
+
 // HasQBittorrent returns true if qBittorrent is configured.
 func (c *Config) HasQBittorrent() bool {
-	return c.QBUrl != ""
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.hasQBittorrentLocked()
 }
 
 // HasProwlarr returns true if Prowlarr is configured.
 func (c *Config) HasProwlarr() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.ProwlarrURL != "" && c.ProwlarrAPIKey != ""
 }
 
 // HasAudiobookshelf returns true if ABS is configured.
 func (c *Config) HasAudiobookshelf() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.ABSURL != "" && c.ABSToken != ""
 }
 
 // HasKavita returns true if Kavita is configured.
 func (c *Config) HasKavita() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.KavitaURL != "" && (c.KavitaAPIKey != "" || (c.KavitaUser != "" && c.KavitaPass != ""))
 }
 
 // HasCalibre returns true if Calibre library path is configured.
 func (c *Config) HasCalibre() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.CalibreLibraryPath != ""
 }
 
@@ -546,11 +587,15 @@ func (c *Config) HasAuth() bool {
 
 // HasKomga returns true if Komga is configured.
 func (c *Config) HasKomga() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.KomgaURL != "" && c.KomgaUser != "" && c.KomgaPass != ""
 }
 
 // HasSABnzbd returns true if SABnzbd is configured.
 func (c *Config) HasSABnzbd() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.SABnzbdURL != "" && c.SABnzbdAPIKey != ""
 }
 
@@ -564,19 +609,33 @@ func (c *Config) HasDeluge() bool {
 	return c.DelugeURL != ""
 }
 
+func (c *Config) hasTransmissionLocked() bool {
+	return c.TransmissionURL != ""
+}
+
 // HasTransmission returns true if Transmission is configured.
 func (c *Config) HasTransmission() bool {
-	return c.TransmissionURL != ""
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.hasTransmissionLocked()
+}
+
+func (c *Config) hasRTorrentLocked() bool {
+	return c.RTorrentURL != ""
 }
 
 // HasRTorrent returns true if rTorrent is configured.
 func (c *Config) HasRTorrent() bool {
-	return c.RTorrentURL != ""
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.hasRTorrentLocked()
 }
 
 // HasTorrentClient returns true if any torrent download backend is configured.
 func (c *Config) HasTorrentClient() bool {
-	return c.HasQBittorrent() || c.HasTransmission() || c.HasRTorrent()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.hasQBittorrentLocked() || c.hasTransmissionLocked() || c.hasRTorrentLocked()
 }
 
 // ActiveTorrentClient resolves which torrent backend handles torrents:
@@ -586,39 +645,108 @@ func (c *Config) HasTorrentClient() bool {
 //   - otherwise Transmission, then rTorrent, whichever is configured;
 //   - else "" (no torrent client).
 func (c *Config) ActiveTorrentClient() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	switch strings.ToLower(strings.TrimSpace(c.TorrentClient)) {
 	case "qbittorrent", "qbit", "qb":
-		if c.HasQBittorrent() {
+		if c.hasQBittorrentLocked() {
 			return "qbittorrent"
 		}
 	case "transmission":
-		if c.HasTransmission() {
+		if c.hasTransmissionLocked() {
 			return "transmission"
 		}
 	case "rtorrent":
-		if c.HasRTorrent() {
+		if c.hasRTorrentLocked() {
 			return "rtorrent"
 		}
 	}
-	if c.HasQBittorrent() {
+	if c.hasQBittorrentLocked() {
 		return "qbittorrent"
 	}
-	if c.HasTransmission() {
+	if c.hasTransmissionLocked() {
 		return "transmission"
 	}
-	if c.HasRTorrent() {
+	if c.hasRTorrentLocked() {
 		return "rtorrent"
 	}
 	return ""
 }
 
+// QBConfig returns a consistent snapshot of the qBittorrent connection fields.
+func (c *Config) QBConfig() (url, user, pass string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.QBUrl, c.QBUser, c.QBPass
+}
+
+// TransmissionConfig returns a consistent snapshot of the Transmission connection fields.
+func (c *Config) TransmissionConfig() (url, user, pass string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.TransmissionURL, c.TransmissionUser, c.TransmissionPass
+}
+
+// RTorrentConfig returns a consistent snapshot of the rTorrent connection fields.
+func (c *Config) RTorrentConfig() (url, user, pass, dir string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.RTorrentURL, c.RTorrentUser, c.RTorrentPass, c.RTorrentDirectory
+}
+
+// SABnzbdConfig returns a consistent snapshot of the SABnzbd connection fields.
+func (c *Config) SABnzbdConfig() (url, apiKey, category string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.SABnzbdURL, c.SABnzbdAPIKey, c.SABnzbdCategory
+}
+
+// ProwlarrConfig returns a consistent snapshot of the Prowlarr connection fields.
+func (c *Config) ProwlarrConfig() (url, apiKey string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.ProwlarrURL, c.ProwlarrAPIKey
+}
+
+// ABSConfig returns a consistent snapshot of the Audiobookshelf connection fields.
+func (c *Config) ABSConfig() (url, token, libID, ebookLibID, publicURL string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.ABSURL, c.ABSToken, c.ABSLibraryID, c.ABSEbookLibraryID, c.ABSPublicURL
+}
+
+// KavitaConfig returns a consistent snapshot of the Kavita connection fields.
+func (c *Config) KavitaConfig() (url, user, pass, apiKey, ebookLibID, mangaLibID, publicURL string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.KavitaURL, c.KavitaUser, c.KavitaPass, c.KavitaAPIKey, c.KavitaEbookLibraryID, c.KavitaMangaLibraryID, c.KavitaPublicURL
+}
+
+// KomgaConfig returns a consistent snapshot of the Komga connection fields.
+func (c *Config) KomgaConfig() (url, user, pass, libID, libPath string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.KomgaURL, c.KomgaUser, c.KomgaPass, c.KomgaLibraryID, c.KomgaLibraryPath
+}
+
+// CalibreConfig returns a consistent snapshot of the Calibre connection fields.
+func (c *Config) CalibreConfig() (url, libPath string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.CalibreURL, c.CalibreLibraryPath
+}
+
 // HasFlibusta returns true if Flibusta is configured and enabled.
 func (c *Config) HasFlibusta() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.FlibustaEnabled && c.FlibustaURL != ""
 }
 
 // HasZLibrary returns true if Z-Library is configured and enabled.
 func (c *Config) HasZLibrary() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.ZLibraryEnabled && c.ZLibraryEmail != "" && c.ZLibraryPassword != ""
 }
 
@@ -627,24 +755,10 @@ func (c *Config) HasBookTracker() bool {
 	return c.BookTrackerEnabled && c.BookTrackerURL != "" && c.BookTrackerUser != "" && c.BookTrackerPass != ""
 }
 
-// applySettingsFileOverrides reads the JSON settings file at c.SettingsFile (if
-// it exists) and overrides matching string/bool/int fields on the Config.
-// Missing or unparseable files are silently ignored so the env-only path keeps
-// working — this is best-effort layering, not a hard config source.
-func (c *Config) applySettingsFileOverrides() {
-	if c.SettingsFile == "" {
-		return
-	}
-	data, err := os.ReadFile(c.SettingsFile)
-	if err != nil {
-		return
-	}
-	var raw map[string]interface{}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return
-	}
-
-	strPtrs := map[string]*string{
+// stringSettingFields maps settings.json string keys to their corresponding
+// Config struct pointers.
+func (c *Config) stringSettingFields() map[string]*string {
+	return map[string]*string{
 		"qb_url":                    &c.QBUrl,
 		"qb_user":                   &c.QBUser,
 		"qb_pass":                   &c.QBPass,
@@ -691,13 +805,144 @@ func (c *Config) applySettingsFileOverrides() {
 		"manga_incoming_dir":        &c.MangaIncomingDir,
 		"flibusta_url":              &c.FlibustaURL,
 	}
+}
+
+func (c *Config) captureEnvBaselineLocked() {
+	fields := c.stringSettingFields()
+	c.envBaseline = make(map[string]string, len(fields))
+	for key, ptr := range fields {
+		c.envBaseline[key] = *ptr
+	}
+}
+
+func isBaseURLSettingKey(key string) bool {
+	for _, k := range BaseURLSettingKeys {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeTorrentClient maps user input onto a canonical torrent client name
+// ("qbittorrent", "transmission", "rtorrent") or "" for auto-detect.
+func NormalizeTorrentClient(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "qbittorrent", "qbit", "qb":
+		return "qbittorrent"
+	case "transmission":
+		return "transmission"
+	case "rtorrent":
+		return "rtorrent"
+	default:
+		return ""
+	}
+}
+
+// AnnasConfig returns a consistent snapshot of Anna's Archive settings.
+func (c *Config) AnnasConfig() (domain, secretKey string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.AnnasArchiveDomain, c.AnnasArchiveSecretKey
+}
+
+// FlibustaConfig returns a consistent snapshot of Flibusta settings.
+func (c *Config) FlibustaConfig() (enabled bool, url string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.FlibustaEnabled, c.FlibustaURL
+}
+
+// LibraryDirs returns a consistent snapshot of the ebook, audiobook, and manga
+// library root directories.
+func (c *Config) LibraryDirs() (ebook, audiobook, manga string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.EbookDir, c.AudiobookDir, c.MangaDir
+}
+
+// IncomingDirs returns a consistent snapshot of the incoming download directories.
+func (c *Config) IncomingDirs() (incoming, mangaIncoming string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.IncomingDir, c.MangaIncomingDir
+}
+
+// ApplyRuntimeStringSettings updates recognized string settings on the live
+// Config under write lock. Clearing a field (empty string) reverts it to the
+// env-layer baseline captured at startup so runtime behavior matches a restart.
+// Returns the set of recognized keys that were present in data.
+func (c *Config) ApplyRuntimeStringSettings(data map[string]interface{}) map[string]bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.envBaseline == nil {
+		c.captureEnvBaselineLocked()
+	}
+
+	applied := make(map[string]bool)
+	fields := c.stringSettingFields()
+	for key, fieldPtr := range fields {
+		v, ok := data[key]
+		if !ok {
+			continue
+		}
+		s, isStr := v.(string)
+		if !isStr {
+			continue
+		}
+		if key == "torrent_client" {
+			s = NormalizeTorrentClient(s)
+		} else if isBaseURLSettingKey(key) {
+			s = NormalizeBaseURL(s)
+		} else if key == "annas_archive_domain" {
+			s = sources.NormalizeDomain(s)
+		}
+		if s == "" {
+			*fieldPtr = c.envBaseline[key]
+		} else {
+			*fieldPtr = s
+		}
+		applied[key] = true
+	}
+	return applied
+}
+
+// applySettingsFileOverrides reads the JSON settings file at c.SettingsFile (if
+// it exists) and overrides matching string/bool/int fields on the Config.
+// Missing or unparseable files are silently ignored so the env-only path keeps
+// working — this is best-effort layering, not a hard config source.
+func (c *Config) applySettingsFileOverrides() {
+	if c.SettingsFile == "" {
+		return
+	}
+	data, err := os.ReadFile(c.SettingsFile)
+	if err != nil {
+		return
+	}
+	var raw map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return
+	}
+
+	strPtrs := c.stringSettingFields()
 	for key, fieldPtr := range strPtrs {
 		v, ok := raw[key]
 		if !ok {
 			continue
 		}
 		s, isStr := v.(string)
-		if !isStr || s == "" {
+		if !isStr || strings.TrimSpace(s) == "" {
+			continue
+		}
+		if key == "torrent_client" {
+			s = NormalizeTorrentClient(s)
+		} else if isBaseURLSettingKey(key) {
+			s = NormalizeBaseURL(s)
+		} else if key == "annas_archive_domain" {
+			s = sources.NormalizeDomain(s)
+		}
+		if s == "" {
 			continue
 		}
 		*fieldPtr = s
@@ -857,8 +1102,19 @@ func getEnvBool(key string, fallback bool) bool {
 }
 
 // ReloadSettingsFile re-applies the overrides stored in SettingsFile on top of
-// the current values. It is what a fresh process does at start-up, exposed so
-// tests (and tooling) can prove a persisted setting survives a restart.
+// the startup environment baseline (when captured). It mirrors what a fresh
+// process does at start-up, exposed so tests (and tooling) can prove a
+// persisted setting survives a restart.
 func (c *Config) ReloadSettingsFile() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.envBaseline != nil {
+		for key, ptr := range c.stringSettingFields() {
+			*ptr = c.envBaseline[key]
+		}
+	}
 	c.applySettingsFileOverrides()
+	c.AnnasArchiveDomain = sources.NormalizeDomain(c.AnnasArchiveDomain)
+	c.TorrentClient = NormalizeTorrentClient(c.TorrentClient)
+	c.normalizeServiceURLs()
 }

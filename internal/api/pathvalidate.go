@@ -23,6 +23,7 @@ func validateAllowedPath(path string, cfg *config.Config) error {
 		return fmt.Errorf("invalid path")
 	}
 
+	cfg.RLock()
 	roots := []string{
 		cfg.EbookDir,
 		cfg.AudiobookDir,
@@ -34,6 +35,7 @@ func validateAllowedPath(path string, cfg *config.Config) error {
 		cfg.KavitaMangaLibraryPath,
 		cfg.KomgaLibraryPath,
 	}
+	cfg.RUnlock()
 
 	for _, root := range roots {
 		if root == "" {

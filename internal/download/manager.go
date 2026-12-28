@@ -23,6 +23,7 @@ import (
 type Manager struct {
 	cfg           *config.Config
 	db            *db.DB
+	torrentMu     sync.RWMutex
 	torrent       TorrentClient
 	sab           *SABnzbdClient
 	direct        *DirectDownloader
@@ -33,6 +34,20 @@ type Manager struct {
 
 	mu   sync.Mutex
 	jobs map[string]*models.DownloadJob
+}
+
+// SetTorrentClient updates the active torrent client at runtime.
+func (m *Manager) SetTorrentClient(tc TorrentClient) {
+	m.torrentMu.Lock()
+	m.torrent = tc
+	m.torrentMu.Unlock()
+}
+
+func (m *Manager) activeTorrent() TorrentClient {
+	m.torrentMu.RLock()
+	tc := m.torrent
+	m.torrentMu.RUnlock()
+	return tc
 }
 
 // SetWebhookSender sets the webhook sender for download notifications.
@@ -89,7 +104,8 @@ func (m *Manager) StartAnnasDownload(md5, title string) (*models.DownloadJob, er
 // StartAnnasDownloadFor is StartAnnasDownload for a grab that satisfies a
 // wanted-list row: the finished import links the row to the new file.
 func (m *Manager) StartAnnasDownloadFor(md5, title string, wantedID int64) (*models.DownloadJob, error) {
-	job := m.createJob(title, "annas", fmt.Sprintf("https://%s/md5/%s", m.cfg.AnnasArchiveDomain, md5))
+	annasDomain, _ := m.cfg.AnnasConfig()
+	job := m.createJob(title, "annas", fmt.Sprintf("https://%s/md5/%s", annasDomain, md5))
 	job.MD5 = md5
 	job.MediaType = "ebook"
 	job.WantedID = wantedID
@@ -104,13 +120,14 @@ func (m *Manager) StartAnnasDownloadFor(md5, title string, wantedID int64) (*mod
 
 // StartTorrentDownload adds a torrent to the active torrent client.
 func (m *Manager) StartTorrentDownload(torrentURL, title, savePath, category, expectedInfoHash string) error {
-	if m.torrent == nil {
+	tc := m.activeTorrent()
+	if tc == nil {
 		return fmt.Errorf("no torrent download client configured")
 	}
 	if err := m.validateClientFetchURL(torrentURL); err != nil {
 		return err
 	}
-	return m.torrent.AddTorrent(torrentURL, title, savePath, category, expectedInfoHash)
+	return tc.AddTorrent(torrentURL, title, savePath, category, expectedInfoHash)
 }
 
 // validateClientFetchURL guards URLs handed to the torrent/NZB client. The
@@ -128,9 +145,11 @@ func (m *Manager) validateClientFetchURL(rawURL string) error {
 	}
 	// The configured Prowlarr origin is operator-supplied, not attacker-supplied,
 	// and is normally a LAN address the outbound guard would reject.
-	if m.cfg != nil && m.cfg.ProwlarrURL != "" {
-		if _, err := netutil.ValidateSameOriginHTTPURL(rawURL, m.cfg.ProwlarrURL); err == nil {
-			return nil
+	if m.cfg != nil {
+		if prowlarrURL, _ := m.cfg.ProwlarrConfig(); prowlarrURL != "" {
+			if _, err := netutil.ValidateSameOriginHTTPURL(rawURL, prowlarrURL); err == nil {
+				return nil
+			}
 		}
 	}
 	return netutil.ValidateOutboundURL(rawURL)
@@ -510,7 +529,7 @@ func (m *Manager) GetDownloads() []models.DownloadStatus {
 	var downloads []models.DownloadStatus
 
 	// Active torrent client (qBittorrent, Transmission or rTorrent).
-	if m.torrent != nil {
+	if tc := m.activeTorrent(); tc != nil {
 		for _, cat := range []struct {
 			name  string
 			label string
@@ -519,7 +538,7 @@ func (m *Manager) GetDownloads() []models.DownloadStatus {
 			{m.cfg.QBAudiobookCategory, "audiobook"},
 			{m.cfg.QBMangaCategory, "manga"},
 		} {
-			torrents, err := m.torrent.GetTorrents(cat.name)
+			torrents, err := tc.GetTorrents(cat.name)
 			if err != nil {
 				continue
 			}
@@ -595,19 +614,20 @@ var ErrTorrentNotFound = errors.New("torrent not found")
 // Anything else is refused: the client may be shared with other apps, and
 // qBittorrent reads "all" or a "|"-separated list in place of a hash.
 func (m *Manager) DeleteTorrent(hash string) error {
-	if m.torrent == nil {
+	tc := m.activeTorrent()
+	if tc == nil {
 		return fmt.Errorf("no torrent download client configured")
 	}
 	var listErr error
 	for _, category := range []string{m.cfg.QBCategory, m.cfg.QBAudiobookCategory, m.cfg.QBMangaCategory} {
-		torrents, err := m.torrent.GetTorrents(category)
+		torrents, err := tc.GetTorrents(category)
 		if err != nil {
 			listErr = err
 			continue
 		}
 		for _, t := range torrents {
 			if t.Hash != "" && strings.EqualFold(t.Hash, hash) {
-				return m.torrent.DeleteTorrent(t.Hash, true)
+				return tc.DeleteTorrent(t.Hash, true)
 			}
 		}
 	}
@@ -644,16 +664,16 @@ func (m *Manager) ClearFinished() (int, int, error) {
 
 	// Clear completed torrents from the active torrent client.
 	torrentsCleared := 0
-	if m.torrent != nil {
+	if tc := m.activeTorrent(); tc != nil {
 		for _, cat := range []string{m.cfg.QBCategory, m.cfg.QBAudiobookCategory, m.cfg.QBMangaCategory} {
-			torrents, err := m.torrent.GetTorrents(cat)
+			torrents, err := tc.GetTorrents(cat)
 			if err != nil {
 				continue
 			}
 			for _, t := range torrents {
 				status := MapTorrentStatus(t.State)
 				if status == "completed" || t.State == "error" || t.State == "missingFiles" {
-					if err := m.torrent.DeleteTorrent(t.Hash, false); err == nil {
+					if err := tc.DeleteTorrent(t.Hash, false); err == nil {
 						torrentsCleared++
 					}
 				}

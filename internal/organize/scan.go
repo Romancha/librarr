@@ -31,12 +31,13 @@ func NewAudiobookScanner(cfg *config.Config, database *db.DB, targets *LibraryTa
 
 // Start begins the background scan loop. It blocks until ctx is cancelled.
 func (s *AudiobookScanner) Start(ctx context.Context) {
-	if s.cfg.AudiobookDir == "" {
+	_, audiobookDir, _ := s.cfg.LibraryDirs()
+	if audiobookDir == "" {
 		slog.Info("audiobook scanner disabled (AUDIOBOOK_DIR not configured)")
 		return
 	}
 
-	slog.Info("audiobook folder scanner started", "dir", s.cfg.AudiobookDir, "interval", "5m")
+	slog.Info("audiobook folder scanner started", "dir", audiobookDir, "interval", "5m")
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
 
@@ -61,7 +62,11 @@ func (s *AudiobookScanner) scan() {
 		".ogg": true, ".flac": true, ".opus": true,
 	}
 
-	if _, err := os.Stat(s.cfg.AudiobookDir); os.IsNotExist(err) {
+	_, audiobookDir, _ := s.cfg.LibraryDirs()
+	if audiobookDir == "" {
+		return
+	}
+	if _, err := os.Stat(audiobookDir); os.IsNotExist(err) {
 		return
 	}
 	trackedPaths, err := s.db.LibraryPaths("audiobook")
@@ -69,11 +74,11 @@ func (s *AudiobookScanner) scan() {
 		slog.Error("audiobook scanner could not load tracked paths", "error", err)
 		return
 	}
-	trackedRoot := db.NormalizeLibraryPath(s.cfg.AudiobookDir)
+	trackedRoot := db.NormalizeLibraryPath(audiobookDir)
 
 	// Walk the audiobook directory looking for audio files.
 	var newFiles []string
-	filepath.Walk(s.cfg.AudiobookDir, func(path string, info os.FileInfo, err error) error {
+	filepath.Walk(audiobookDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
 			return nil
 		}

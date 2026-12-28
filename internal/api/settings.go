@@ -1,7 +1,10 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -9,6 +12,7 @@ import (
 	"time"
 
 	"github.com/JeremiahM37/librarr/internal/config"
+	"github.com/JeremiahM37/librarr/internal/download"
 	"github.com/JeremiahM37/librarr/internal/netutil"
 	"github.com/JeremiahM37/librarr/internal/sources"
 )
@@ -18,25 +22,50 @@ const maskedValue = "--------"
 // sensitiveKeys are settings keys that should be masked in GET responses.
 var sensitiveKeys = map[string]bool{
 	"prowlarr_api_key":         true,
+	"torznab_api_key":          true,
 	"qb_pass":                  true,
 	"abs_token":                true,
 	"kavita_pass":              true,
 	"kavita_api_key":           true,
 	"api_key":                  true,
 	"auth_password":            true,
+	"oidc_client_secret":       true,
 	"komga_pass":               true,
 	"sabnzbd_api_key":          true,
 	"transmission_pass":        true,
 	"rtorrent_pass":            true,
+	"deluge_password":          true,
+	"zlibrary_password":        true,
+	"booktracker_pass":         true,
 	"annas_archive_secret_key": true,
 	"annas_secret_key":         true,
 }
 
+var wantedIntBounds = map[string]struct{ min, max int }{
+	"scheduler_interval_hours":     {1, 24 * 365},
+	"scheduler_min_score":          {0, 100},
+	"scheduler_item_delay_seconds": {0, 3600},
+	"author_check_interval_days":   {1, 3650},
+}
+
 func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
-	settings := s.loadSettings()
+	s.settingsMu.Lock()
+	settings, err := s.loadSettingsLocked()
+	s.settingsMu.Unlock()
+	if err != nil {
+		slog.Warn("failed to load settings file, falling back to runtime config", "path", s.cfg.SettingsFile, "error", err)
+		settings = make(map[string]interface{})
+	}
+
+	foreignLangFilter := false
+	if s.searchMgr != nil {
+		foreignLangFilter = s.searchMgr.ForeignLangFilterEnabled()
+	}
 
 	// Inject current config values as defaults so the UI can render fields
 	// even when nothing has been saved to settings.json yet.
+	s.cfg.RLock()
+	effectiveImportMode := config.ResolveEffectiveImportMode(s.cfg.ImportMode, s.cfg.RemoveTorrentAfterImport)
 	defaults := map[string]interface{}{
 		"file_org_enabled":            s.cfg.FileOrgEnabled,
 		"annas_archive_domain":        s.cfg.AnnasArchiveDomain,
@@ -50,13 +79,13 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"webnovel_enabled":            s.cfg.WebNovelEnabled,
 		"mangadex_enabled":            s.cfg.MangaDexEnabled,
 		"max_retries":                 s.cfg.MaxRetries,
-		"foreign_lang_filter":         s.searchMgr.ForeignLangFilterEnabled(),
+		"foreign_lang_filter":         foreignLangFilter,
 		"flibusta_enabled":            s.cfg.FlibustaEnabled,
 		"flibusta_url":                s.cfg.FlibustaURL,
 		"zlibrary_enabled":            s.cfg.ZLibraryEnabled,
 		"remove_torrent_after_import": s.cfg.RemoveTorrentAfterImport,
 		"import_mode":                 config.NormalizeImportMode(s.cfg.ImportMode),
-		"effective_import_mode":       s.cfg.EffectiveImportMode(),
+		"effective_import_mode":       effectiveImportMode,
 
 		// Wanted list / quality upgrades / author monitoring.
 		"scheduler_enabled":            s.cfg.SchedulerEnabled,
@@ -81,7 +110,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"rtorrent_user":           s.cfg.RTorrentUser,
 		"rtorrent_pass":           s.cfg.RTorrentPass,
 		"rtorrent_directory":      s.cfg.RTorrentDirectory,
-		"torrent_client":          s.cfg.TorrentClient,
+		"torrent_client":          config.NormalizeTorrentClient(s.cfg.TorrentClient),
 		"prowlarr_url":            s.cfg.ProwlarrURL,
 		"prowlarr_api_key":        s.cfg.ProwlarrAPIKey,
 		"sabnzbd_url":             s.cfg.SABnzbdURL,
@@ -101,12 +130,22 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"calibre_url":             s.cfg.CalibreURL,
 		"calibre_library_path":    s.cfg.CalibreLibraryPath,
 	}
+	s.cfg.RUnlock()
 
 	// Merge defaults under settings (settings override).
 	for k, v := range defaults {
 		if _, exists := settings[k]; !exists {
 			settings[k] = v
 		}
+	}
+
+	// Ensure select-box enum fields are canonical even if settings.json was
+	// hand-edited with an alias (e.g. "qbit").
+	if v, ok := settings["torrent_client"].(string); ok {
+		settings["torrent_client"] = config.NormalizeTorrentClient(v)
+	}
+	if v, ok := settings["import_mode"].(string); ok {
+		settings["import_mode"] = config.NormalizeImportMode(v)
 	}
 
 	// Mask sensitive values.
@@ -144,7 +183,23 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		// rule below delete the override, which is the automatic mode.
 		data["import_mode"] = config.NormalizeImportMode(value)
 	}
+	if value, ok := data["torrent_client"].(string); ok {
+		// Normalizing to "" for an unrecognized value deletes the override,
+		// returning to auto-detect.
+		data["torrent_client"] = config.NormalizeTorrentClient(value)
+	}
 	normalizeSettingURLs(data)
+
+	// Drop out-of-range numeric wanted settings before persisting so
+	// settings.json never diverges from the validated live runtime values.
+	for k, bounds := range wantedIntBounds {
+		if v, exists := data[k]; exists {
+			n, ok := v.(float64)
+			if !ok || int(n) < bounds.min || int(n) > bounds.max {
+				delete(data, k)
+			}
+		}
+	}
 
 	// Don't save masked values (user didn't change them).
 	for k := range sensitiveKeys {
@@ -155,13 +210,27 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Load existing settings and merge.
-	existing := s.loadSettings()
+	// Serialize settings.json read-merge-write and live Config application so
+	// concurrent saves cannot lose updates or apply out of order.
+	s.settingsMu.Lock()
+
+	// Load existing settings and merge. Abort on read/parse error rather than
+	// overwriting an unreadable or hand-edited settings.json with partial data.
+	existing, err := s.loadSettingsLocked()
+	if err != nil {
+		s.settingsMu.Unlock()
+		slog.Error("settings load failed before save", "path", s.cfg.SettingsFile, "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"success": false, "error": "Failed to save settings",
+		})
+		return
+	}
 	for k, v := range data {
+		if k == "annas_archive_secret_key" {
+			delete(existing, "annas_secret_key")
+		}
 		// Clearing a string field deletes the override, so the env value (or
-		// default) reapplies on next startup. Without this, settings.json
-		// would hold "" and the UI would show "" while the runtime kept
-		// using the env value — those two views would disagree.
+		// default) reapplies immediately and on next startup.
 		if str, isStr := v.(string); isStr && str == "" {
 			delete(existing, k)
 			continue
@@ -174,6 +243,7 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	// underlying filesystem error to the browser.
 	jsonBytes, err := json.MarshalIndent(existing, "", "  ")
 	if err != nil {
+		s.settingsMu.Unlock()
 		slog.Error("settings marshal failed", "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
 			"success": false, "error": "Failed to save settings",
@@ -182,6 +252,7 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := os.WriteFile(s.cfg.SettingsFile, jsonBytes, 0600); err != nil {
+		s.settingsMu.Unlock()
 		slog.Error("settings write failed", "path", s.cfg.SettingsFile, "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
 			"success": false, "error": "Failed to save settings",
@@ -189,16 +260,18 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	username, _ := r.Context().Value(ctxUsername).(string)
-	s.db.LogActivity(username, "settings_changed", "settings", "Settings updated")
-
 	// Apply runtime-updatable settings immediately.
 	if v, ok := data["foreign_lang_filter"]; ok {
-		if b, ok := v.(bool); ok {
+		if b, ok := v.(bool); ok && s.searchMgr != nil {
 			s.searchMgr.SetForeignLangFilter(b)
 			slog.Info("foreign language filter updated", "enabled", b)
 		}
 	}
+
+	var importModeChanged bool
+	var newImportMode string
+	var flibustaToggled bool
+	s.cfg.Lock()
 	if v, ok := data["remove_torrent_after_import"]; ok {
 		if b, ok := v.(bool); ok {
 			s.cfg.RemoveTorrentAfterImport = b
@@ -208,25 +281,130 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	// An empty value is the automatic mode, so it is applied like any other —
 	// the merge above has already dropped the override from settings.json.
 	if v, ok := data["import_mode"].(string); ok {
-		s.cfg.ImportMode = config.NormalizeImportMode(v)
-		slog.Info("import mode updated", "mode", s.cfg.ImportMode,
+		newImportMode = config.NormalizeImportMode(v)
+		s.cfg.ImportMode = newImportMode
+		importModeChanged = true
+	}
+	if b, ok := data["file_org_enabled"].(bool); ok {
+		s.cfg.FileOrgEnabled = b
+	}
+	if b, ok := data["webnovel_enabled"].(bool); ok {
+		s.cfg.WebNovelEnabled = b
+	}
+	if b, ok := data["mangadex_enabled"].(bool); ok {
+		s.cfg.MangaDexEnabled = b
+	}
+	if b, ok := data["flibusta_enabled"].(bool); ok {
+		s.cfg.FlibustaEnabled = b
+		flibustaToggled = true
+	}
+	if b, ok := data["zlibrary_enabled"].(bool); ok {
+		s.cfg.ZLibraryEnabled = b
+	}
+	s.applyWantedSettingsLocked(data)
+	s.cfg.Unlock()
+
+	// Live-apply all string settings (integrations, directories, Anna's Archive, etc.).
+	applied := s.cfg.ApplyRuntimeStringSettings(data)
+	if flibustaToggled {
+		applied["flibusta_enabled"] = true
+	}
+	s.applyRuntimeIntegrationSideEffects(applied)
+	s.settingsMu.Unlock()
+
+	if importModeChanged {
+		slog.Info("import mode updated", "mode", newImportMode,
 			"effective", s.cfg.EffectiveImportMode())
 	}
-	if v, ok := data["annas_archive_domain"].(string); ok && v != "" {
-		s.cfg.AnnasArchiveDomain = sources.NormalizeDomain(v)
-	}
-	if v, ok := data["annas_archive_secret_key"].(string); ok && v != "" {
-		s.cfg.AnnasArchiveSecretKey = v
-		slog.Info("annas archive secret key updated")
-	}
-	s.applyWantedSettings(data)
+
+	username, _ := r.Context().Value(ctxUsername).(string)
+	s.db.LogActivity(username, "settings_changed", "settings", "Settings updated")
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{"success": true})
 }
 
-// applyWantedSettings pushes scheduler / upgrade / author-monitor keys from
-// a settings payload into the live config.
-func (s *Server) applyWantedSettings(data map[string]interface{}) {
+func hasAnyAppliedKey(applied map[string]bool, keys ...string) bool {
+	for _, k := range keys {
+		if applied[k] {
+			return true
+		}
+	}
+	return false
+}
+
+// applyRuntimeIntegrationSideEffects resets cached client sessions/auth state,
+// clears tripped search circuit breakers, and switches the active torrent
+// client when relevant settings change live.
+func (s *Server) applyRuntimeIntegrationSideEffects(applied map[string]bool) {
+	if len(applied) == 0 {
+		return
+	}
+
+	qbChanged := hasAnyAppliedKey(applied, "qb_url", "qb_user", "qb_pass")
+	transChanged := hasAnyAppliedKey(applied, "transmission_url", "transmission_user", "transmission_pass")
+	rtChanged := hasAnyAppliedKey(applied, "rtorrent_url", "rtorrent_user", "rtorrent_pass", "rtorrent_directory")
+	torrentSelectorChanged := applied["torrent_client"]
+
+	if qbChanged && s.qb != nil {
+		s.qb.ResetAuth()
+		slog.Info("qBittorrent settings updated live")
+	}
+	if transChanged && s.transmission != nil {
+		s.transmission.ResetSession()
+		slog.Info("Transmission settings updated live")
+	}
+	if rtChanged {
+		slog.Info("rTorrent settings updated live")
+	}
+
+	if qbChanged || transChanged || rtChanged || torrentSelectorChanged {
+		tc := download.SelectTorrentClient(s.cfg, s.qb, s.transmission, s.rtorrent)
+		if s.downloadMgr != nil {
+			s.downloadMgr.SetTorrentClient(tc)
+		}
+		if s.watcher != nil {
+			s.watcher.SetTorrentClient(tc)
+		}
+		active := ""
+		if tc != nil {
+			active = tc.Name()
+		}
+		slog.Info("active torrent client refreshed", "client", active)
+	}
+
+	if hasAnyAppliedKey(applied, "prowlarr_url", "prowlarr_api_key") {
+		if s.searchMgr != nil {
+			s.searchMgr.ResetSources("prowlarr", "prowlarr_audiobooks", "prowlarr_manga")
+		}
+		slog.Info("Prowlarr settings updated live", "enabled", s.cfg.HasProwlarr())
+	}
+	if hasAnyAppliedKey(applied, "annas_archive_domain", "annas_archive_secret_key") {
+		if s.searchMgr != nil {
+			s.searchMgr.ResetSources("annas", "annas_manga")
+		}
+	}
+	if hasAnyAppliedKey(applied, "flibusta_url", "flibusta_enabled") {
+		if s.searchMgr != nil {
+			s.searchMgr.ResetSources("flibusta")
+		}
+	}
+	if hasAnyAppliedKey(applied, "sabnzbd_url", "sabnzbd_api_key", "sabnzbd_category") {
+		slog.Info("SABnzbd settings updated live", "enabled", s.cfg.HasSABnzbd())
+	}
+	if hasAnyAppliedKey(applied, "abs_url", "abs_token", "abs_library_id", "abs_ebook_library_id",
+		"kavita_url", "kavita_user", "kavita_pass", "kavita_api_key", "kavita_ebook_library_id", "kavita_manga_library_id") {
+		if s.linkSync != nil {
+			s.linkSync.Kick()
+		}
+	}
+	if applied["annas_archive_secret_key"] {
+		slog.Info("annas archive secret key updated")
+	}
+}
+
+// applyWantedSettingsLocked pushes scheduler / upgrade / author-monitor keys
+// from a settings payload into the live config. Caller must hold s.cfg.Lock().
+func (s *Server) applyWantedSettingsLocked(data map[string]interface{}) {
 	boolKeys := map[string]*bool{
 		"scheduler_enabled":       &s.cfg.SchedulerEnabled,
 		"scheduler_auto_download": &s.cfg.SchedulerAutoDownload,
@@ -240,29 +418,29 @@ func (s *Server) applyWantedSettings(data map[string]interface{}) {
 			*ptr = v
 		}
 	}
-	intKeys := map[string]struct {
-		ptr      *int
-		min, max int
-	}{
-		"scheduler_interval_hours":     {&s.cfg.SchedulerIntervalHours, 1, 24 * 365},
-		"scheduler_min_score":          {&s.cfg.SchedulerMinScore, 0, 100},
-		"scheduler_item_delay_seconds": {&s.cfg.SchedulerItemDelaySeconds, 0, 3600},
-		"author_check_interval_days":   {&s.cfg.AuthorCheckIntervalDays, 1, 3650},
+	intKeys := map[string]*int{
+		"scheduler_interval_hours":     &s.cfg.SchedulerIntervalHours,
+		"scheduler_min_score":          &s.cfg.SchedulerMinScore,
+		"scheduler_item_delay_seconds": &s.cfg.SchedulerItemDelaySeconds,
+		"author_check_interval_days":   &s.cfg.AuthorCheckIntervalDays,
 	}
-	for k, spec := range intKeys {
+	for k, ptr := range intKeys {
+		bounds := wantedIntBounds[k]
 		if v, ok := data[k].(float64); ok {
 			n := int(v)
-			if n >= spec.min && n <= spec.max {
-				*spec.ptr = n
+			if n >= bounds.min && n <= bounds.max {
+				*ptr = n
 			}
 		}
 	}
 }
 
-// persistSettings merges values into settings.json without touching the
-// live config (callers apply what they need themselves).
-func (s *Server) persistSettings(values map[string]interface{}) error {
-	existing := s.loadSettings()
+// persistSettingsLocked merges values into settings.json. Caller must hold s.settingsMu.
+func (s *Server) persistSettingsLocked(values map[string]interface{}) error {
+	existing, err := s.loadSettingsLocked()
+	if err != nil {
+		return err
+	}
 	for k, v := range values {
 		existing[k] = v
 	}
@@ -271,6 +449,14 @@ func (s *Server) persistSettings(values map[string]interface{}) error {
 		return err
 	}
 	return os.WriteFile(s.cfg.SettingsFile, jsonBytes, 0600)
+}
+
+// persistSettings merges values into settings.json without touching the
+// live config (callers apply what they need themselves).
+func (s *Server) persistSettings(values map[string]interface{}) error {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	return s.persistSettingsLocked(values)
 }
 
 // normalizeSettingURLs repairs service base URLs in an incoming settings
@@ -293,14 +479,28 @@ func normalizeSettingURLs(data map[string]interface{}) {
 	}
 }
 
-func (s *Server) loadSettings() map[string]interface{} {
+// loadSettingsLocked reads settings.json. Caller must hold s.settingsMu.
+// Missing or empty files return an empty map without error; unreadable or
+// malformed JSON files return an error so saves do not overwrite them.
+func (s *Server) loadSettingsLocked() (map[string]interface{}, error) {
 	settings := make(map[string]interface{})
+	if s.cfg.SettingsFile == "" {
+		return settings, nil
+	}
 	data, err := os.ReadFile(s.cfg.SettingsFile)
 	if err != nil {
-		return settings
+		if os.IsNotExist(err) {
+			return settings, nil
+		}
+		return nil, err
 	}
-	_ = json.Unmarshal(data, &settings)
-	return settings
+	if len(bytes.TrimSpace(data)) == 0 {
+		return settings, nil
+	}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		return nil, err
+	}
+	return settings, nil
 }
 
 // validateTestURL checks integration test URLs (admin-only). Homelab services
@@ -309,22 +509,69 @@ func validateTestURL(rawURL string) error {
 	return netutil.ValidateIntegrationURL(rawURL)
 }
 
-// handleTestProwlarr actually tests the Prowlarr API connection.
-func (s *Server) handleTestProwlarr(w http.ResponseWriter, r *http.Request) {
-	var data struct {
-		URL    string `json:"url"`
-		APIKey string `json:"api_key"`
-	}
-	json.NewDecoder(r.Body).Decode(&data)
+// newTestHTTPClient returns an HTTP client for /api/test/* handlers with
+// dial-time metadata SSRF blocking and safe redirect handling.
+func newTestHTTPClient() *http.Client {
+	return netutil.NewIntegrationHTTPClient(10 * time.Second)
+}
 
-	testURL := strings.TrimRight(data.URL, "/")
-	apiKey := data.APIKey
-	if testURL == "" {
-		testURL = s.cfg.ProwlarrURL
+// decodeOptionalTestPayload parses an optional JSON object body on POST
+// /api/test/* requests. An absent or empty body returns an empty map so
+// callers can test the currently saved configuration without a payload.
+func decodeOptionalTestPayload(r *http.Request) (map[string]string, error) {
+	out := make(map[string]string)
+	if r == nil || r.Body == nil {
+		return out, nil
 	}
-	if apiKey == "" || apiKey == maskedValue {
-		apiKey = s.cfg.ProwlarrAPIKey
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return nil, err
 	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return out, nil
+	}
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	for k, v := range parsed {
+		if str, ok := v.(string); ok {
+			out[k] = str
+		}
+	}
+	return out, nil
+}
+
+// resolveTestField picks the first matching key from payload, falling back to
+// saved when the key was not sent or (for sensitive fields) holds the UI mask
+// sentinel. Explicit empty strings are honored so users can test clearing a
+// password or API key before saving.
+func resolveTestField(payload map[string]string, saved string, sensitive bool, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := payload[k]; ok {
+			if sensitive && v == maskedValue {
+				return saved
+			}
+			return v
+		}
+	}
+	return saved
+}
+
+// handleTestProwlarr tests the Prowlarr API connection using form overrides
+// when provided, falling back to the live configuration.
+func (s *Server) handleTestProwlarr(w http.ResponseWriter, r *http.Request) {
+	payload, err := decodeOptionalTestPayload(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": "Invalid JSON",
+		})
+		return
+	}
+
+	savedURL, savedKey := s.cfg.ProwlarrConfig()
+	testURL := config.NormalizeBaseURL(resolveTestField(payload, savedURL, false, "prowlarr_url", "url"))
+	apiKey := resolveTestField(payload, savedKey, true, "prowlarr_api_key", "api_key")
 
 	if testURL == "" || apiKey == "" {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -340,8 +587,14 @@ func (s *Server) handleTestProwlarr(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	req, _ := http.NewRequest("GET", testURL+"/api/v1/health", nil)
+	client := newTestHTTPClient()
+	req, err := http.NewRequest("GET", testURL+"/api/v1/health", nil)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Invalid URL",
+		})
+		return
+	}
 	req.Header.Set("X-Api-Key", apiKey)
 
 	resp, err := client.Do(req)
@@ -353,49 +606,167 @@ func (s *Server) handleTestProwlarr(w http.ResponseWriter, r *http.Request) {
 	}
 	resp.Body.Close()
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	res := map[string]interface{}{
 		"success": resp.StatusCode == 200,
 		"status":  resp.StatusCode,
-	})
+	}
+	if resp.StatusCode != 200 {
+		res["error"] = fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
-// handleTestQBittorrent actually tests qBittorrent login.
-func (s *Server) handleTestQBittorrent(w http.ResponseWriter, _ *http.Request) {
-	result := s.qb.Diagnose()
-	writeJSON(w, http.StatusOK, result)
-}
-
-// handleTestTransmission tests the Transmission RPC connection.
-func (s *Server) handleTestTransmission(w http.ResponseWriter, _ *http.Request) {
-	result := s.transmission.Diagnose()
-	writeJSON(w, http.StatusOK, result)
-}
-
-// handleTestRTorrent tests the rTorrent XML-RPC connection.
-func (s *Server) handleTestRTorrent(w http.ResponseWriter, _ *http.Request) {
-	result := s.rtorrent.Diagnose()
-	writeJSON(w, http.StatusOK, result)
-}
-
-// handleTestAudiobookshelf actually tests ABS API.
-func (s *Server) handleTestAudiobookshelf(w http.ResponseWriter, _ *http.Request) {
-	if !s.cfg.HasAudiobookshelf() {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"success": false, "error": "Audiobookshelf not configured",
+// handleTestQBittorrent tests qBittorrent login with a fresh client using form
+// overrides when provided, avoiding cached sessions or login backoff.
+func (s *Server) handleTestQBittorrent(w http.ResponseWriter, r *http.Request) {
+	payload, err := decodeOptionalTestPayload(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": "Invalid JSON",
 		})
 		return
 	}
 
-	if err := validateTestURL(s.cfg.ABSURL); err != nil {
+	savedURL, savedUser, savedPass := s.cfg.QBConfig()
+	testURL := config.NormalizeBaseURL(resolveTestField(payload, savedURL, false, "qb_url", "url"))
+	user := resolveTestField(payload, savedUser, false, "qb_user", "username", "user")
+	pass := resolveTestField(payload, savedPass, true, "qb_pass", "password", "pass")
+
+	if testURL == "" {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "qBittorrent not configured",
+		})
+		return
+	}
+	if err := validateTestURL(testURL); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 			"success": false, "error": err.Error(),
 		})
 		return
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	req, _ := http.NewRequest("GET", s.cfg.ABSURL+"/api/libraries", nil)
-	req.Header.Set("Authorization", "Bearer "+s.cfg.ABSToken)
+	tmpClient := download.NewQBittorrentClient(&config.Config{
+		QBUrl:  testURL,
+		QBUser: user,
+		QBPass: pass,
+	})
+	writeJSON(w, http.StatusOK, tmpClient.Diagnose())
+}
+
+// handleTestTransmission tests the Transmission RPC connection using form
+// overrides when provided.
+func (s *Server) handleTestTransmission(w http.ResponseWriter, r *http.Request) {
+	payload, err := decodeOptionalTestPayload(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": "Invalid JSON",
+		})
+		return
+	}
+
+	savedURL, savedUser, savedPass := s.cfg.TransmissionConfig()
+	testURL := config.NormalizeBaseURL(resolveTestField(payload, savedURL, false, "transmission_url", "url"))
+	user := resolveTestField(payload, savedUser, false, "transmission_user", "username", "user")
+	pass := resolveTestField(payload, savedPass, true, "transmission_pass", "password", "pass")
+
+	if testURL == "" {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Transmission not configured",
+		})
+		return
+	}
+	if err := validateTestURL(testURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": err.Error(),
+		})
+		return
+	}
+
+	tmpClient := download.NewTransmissionClient(&config.Config{
+		TransmissionURL:  testURL,
+		TransmissionUser: user,
+		TransmissionPass: pass,
+	})
+	writeJSON(w, http.StatusOK, tmpClient.Diagnose())
+}
+
+// handleTestRTorrent tests the rTorrent XML-RPC connection using form
+// overrides when provided.
+func (s *Server) handleTestRTorrent(w http.ResponseWriter, r *http.Request) {
+	payload, err := decodeOptionalTestPayload(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": "Invalid JSON",
+		})
+		return
+	}
+
+	savedURL, savedUser, savedPass, savedDir := s.cfg.RTorrentConfig()
+	testURL := config.NormalizeBaseURL(resolveTestField(payload, savedURL, false, "rtorrent_url", "url"))
+	user := resolveTestField(payload, savedUser, false, "rtorrent_user", "username", "user")
+	pass := resolveTestField(payload, savedPass, true, "rtorrent_pass", "password", "pass")
+	dir := resolveTestField(payload, savedDir, false, "rtorrent_directory", "directory")
+
+	if testURL == "" {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "rTorrent not configured",
+		})
+		return
+	}
+	if err := validateTestURL(testURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": err.Error(),
+		})
+		return
+	}
+
+	tmpClient := download.NewRTorrentClient(&config.Config{
+		RTorrentURL:       testURL,
+		RTorrentUser:      user,
+		RTorrentPass:      pass,
+		RTorrentDirectory: dir,
+	})
+	writeJSON(w, http.StatusOK, tmpClient.Diagnose())
+}
+
+// handleTestAudiobookshelf tests the Audiobookshelf API using form overrides
+// when provided.
+func (s *Server) handleTestAudiobookshelf(w http.ResponseWriter, r *http.Request) {
+	payload, err := decodeOptionalTestPayload(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": "Invalid JSON",
+		})
+		return
+	}
+
+	savedURL, savedToken, _, _, _ := s.cfg.ABSConfig()
+	testURL := config.NormalizeBaseURL(resolveTestField(payload, savedURL, false, "abs_url", "url"))
+	token := resolveTestField(payload, savedToken, true, "abs_token", "token")
+
+	if testURL == "" || token == "" {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Audiobookshelf not configured",
+		})
+		return
+	}
+
+	if err := validateTestURL(testURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": err.Error(),
+		})
+		return
+	}
+
+	client := newTestHTTPClient()
+	req, err := http.NewRequest("GET", testURL+"/api/libraries", nil)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Invalid URL",
+		})
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -406,29 +777,33 @@ func (s *Server) handleTestAudiobookshelf(w http.ResponseWriter, _ *http.Request
 	}
 	resp.Body.Close()
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	res := map[string]interface{}{
 		"success": resp.StatusCode == 200,
 		"status":  resp.StatusCode,
-	})
+	}
+	if resp.StatusCode != 200 {
+		res["error"] = fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
-// kavitaTestRequest builds the request that proves the configured credentials
+// kavitaTestRequest builds the request that proves the provided credentials
 // work: an authenticated read for an auth key, or a login for a password.
-func (s *Server) kavitaTestRequest() (*http.Request, error) {
-	if s.cfg.KavitaAPIKey != "" {
-		req, err := http.NewRequest(http.MethodGet, s.cfg.KavitaURL+"/api/Library/libraries", nil)
+func kavitaTestRequest(baseURL, apiKey, user, pass string) (*http.Request, error) {
+	if apiKey != "" {
+		req, err := http.NewRequest(http.MethodGet, baseURL+"/api/Library/libraries", nil)
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("x-api-key", s.cfg.KavitaAPIKey)
+		req.Header.Set("x-api-key", apiKey)
 		return req, nil
 	}
 
 	payload, _ := json.Marshal(map[string]string{
-		"username": s.cfg.KavitaUser,
-		"password": s.cfg.KavitaPass,
+		"username": user,
+		"password": pass,
 	})
-	req, err := http.NewRequest(http.MethodPost, s.cfg.KavitaURL+"/api/Account/login", strings.NewReader(string(payload)))
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/api/Account/login", strings.NewReader(string(payload)))
 	if err != nil {
 		return nil, err
 	}
@@ -436,23 +811,37 @@ func (s *Server) kavitaTestRequest() (*http.Request, error) {
 	return req, nil
 }
 
-// handleTestKavita actually tests Kavita credentials.
-func (s *Server) handleTestKavita(w http.ResponseWriter, _ *http.Request) {
-	if !s.cfg.HasKavita() {
+// handleTestKavita tests Kavita credentials using form overrides when provided.
+func (s *Server) handleTestKavita(w http.ResponseWriter, r *http.Request) {
+	payload, err := decodeOptionalTestPayload(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": "Invalid JSON",
+		})
+		return
+	}
+
+	savedURL, savedUser, savedPass, savedAPIKey, _, _, _ := s.cfg.KavitaConfig()
+	testURL := config.NormalizeBaseURL(resolveTestField(payload, savedURL, false, "kavita_url", "url"))
+	user := resolveTestField(payload, savedUser, false, "kavita_user", "username", "user")
+	pass := resolveTestField(payload, savedPass, true, "kavita_pass", "password", "pass")
+	apiKey := resolveTestField(payload, savedAPIKey, true, "kavita_api_key", "api_key")
+
+	if testURL == "" || (apiKey == "" && (user == "" || pass == "")) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"success": false, "error": "Kavita not configured",
 		})
 		return
 	}
 
-	if err := validateTestURL(s.cfg.KavitaURL); err != nil {
+	if err := validateTestURL(testURL); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 			"success": false, "error": err.Error(),
 		})
 		return
 	}
 
-	req, err := s.kavitaTestRequest()
+	req, err := kavitaTestRequest(testURL, apiKey, user, pass)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"success": false, "error": "Connection failed",
@@ -460,7 +849,7 @@ func (s *Server) handleTestKavita(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := newTestHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -470,20 +859,48 @@ func (s *Server) handleTestKavita(w http.ResponseWriter, _ *http.Request) {
 	}
 	resp.Body.Close()
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	res := map[string]interface{}{
 		"success": resp.StatusCode == 200,
 		"status":  resp.StatusCode,
-	})
+	}
+	if resp.StatusCode != 200 {
+		res["error"] = fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
-// handleTestSABnzbd tests SABnzbd API connection.
-func (s *Server) handleTestSABnzbd(w http.ResponseWriter, _ *http.Request) {
-	if s.sab == nil {
+// handleTestSABnzbd tests SABnzbd API connection using form overrides when provided.
+func (s *Server) handleTestSABnzbd(w http.ResponseWriter, r *http.Request) {
+	payload, err := decodeOptionalTestPayload(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": "Invalid JSON",
+		})
+		return
+	}
+
+	savedURL, savedKey, savedCat := s.cfg.SABnzbdConfig()
+	testURL := config.NormalizeBaseURL(resolveTestField(payload, savedURL, false, "sabnzbd_url", "url"))
+	apiKey := resolveTestField(payload, savedKey, true, "sabnzbd_api_key", "api_key")
+	category := resolveTestField(payload, savedCat, false, "sabnzbd_category", "category")
+
+	if testURL == "" || apiKey == "" {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"success": false, "error": "SABnzbd not configured",
 		})
 		return
 	}
-	result := s.sab.Diagnose()
-	writeJSON(w, http.StatusOK, result)
+	if err := validateTestURL(testURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": err.Error(),
+		})
+		return
+	}
+
+	tmpClient := download.NewSABnzbdClient(&config.Config{
+		SABnzbdURL:      testURL,
+		SABnzbdAPIKey:   apiKey,
+		SABnzbdCategory: category,
+	})
+	writeJSON(w, http.StatusOK, tmpClient.Diagnose())
 }

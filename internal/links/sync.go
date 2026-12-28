@@ -142,10 +142,11 @@ func (s *Syncer) RunOnce(ctx context.Context) {
 
 // roots maps each media type to the directory Librarr files it under.
 func (s *Syncer) roots() map[string]string {
+	ebookDir, audiobookDir, mangaDir := s.cfg.LibraryDirs()
 	return map[string]string{
-		"ebook":     s.cfg.EbookDir,
-		"audiobook": s.cfg.AudiobookDir,
-		"manga":     s.cfg.MangaDir,
+		"ebook":     ebookDir,
+		"audiobook": audiobookDir,
+		"manga":     mangaDir,
 	}
 }
 

@@ -78,7 +78,8 @@ func (o *Organizer) RemoveSuperseded(path, expectedSHA256 string) error {
 
 // libraryRootFor returns the configured library root that contains abs.
 func (o *Organizer) libraryRootFor(abs string) (string, bool) {
-	for _, root := range []string{o.cfg.EbookDir, o.cfg.AudiobookDir, o.cfg.MangaDir} {
+	ebookDir, audiobookDir, mangaDir := o.cfg.LibraryDirs()
+	for _, root := range []string{ebookDir, audiobookDir, mangaDir} {
 		root = strings.TrimSpace(root)
 		if root == "" {
 			continue

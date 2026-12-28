@@ -81,52 +81,81 @@ func (s *Server) handleSchedulerConfig(w http.ResponseWriter, r *http.Request) {
 
 	persist := map[string]interface{}{}
 	if req.Enabled != nil {
-		s.cfg.SchedulerEnabled = *req.Enabled
 		persist["scheduler_enabled"] = *req.Enabled
 	}
 	if req.IntervalHours != nil {
-		s.cfg.SchedulerIntervalHours = *req.IntervalHours
 		persist["scheduler_interval_hours"] = *req.IntervalHours
 	}
 	if req.AutoDownload != nil {
-		s.cfg.SchedulerAutoDownload = *req.AutoDownload
 		persist["scheduler_auto_download"] = *req.AutoDownload
 	}
 	if req.MinScore != nil {
-		s.cfg.SchedulerMinScore = *req.MinScore
 		persist["scheduler_min_score"] = *req.MinScore
 	}
 	if req.ItemDelaySeconds != nil {
-		s.cfg.SchedulerItemDelaySeconds = *req.ItemDelaySeconds
 		persist["scheduler_item_delay_seconds"] = *req.ItemDelaySeconds
 	}
 	if req.AutoUpgrade != nil {
-		s.cfg.AutoUpgradeEnabled = *req.AutoUpgrade
 		persist["auto_upgrade_enabled"] = *req.AutoUpgrade
 	}
 	if req.KeepOldFiles != nil {
-		s.cfg.UpgradeKeepOldFiles = *req.KeepOldFiles
 		persist["upgrade_keep_old_files"] = *req.KeepOldFiles
 	}
+
+	s.settingsMu.Lock()
 	if len(persist) > 0 {
-		if err := s.persistSettings(persist); err != nil {
-			slog.Warn("scheduler config applied but not persisted", "error", err)
+		if err := s.persistSettingsLocked(persist); err != nil {
+			s.settingsMu.Unlock()
+			slog.Error("scheduler config persist failed", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+				"success": false, "error": "Failed to save scheduler configuration",
+			})
+			return
 		}
+	}
+
+	s.cfg.Lock()
+	if req.Enabled != nil {
+		s.cfg.SchedulerEnabled = *req.Enabled
+	}
+	if req.IntervalHours != nil {
+		s.cfg.SchedulerIntervalHours = *req.IntervalHours
+	}
+	if req.AutoDownload != nil {
+		s.cfg.SchedulerAutoDownload = *req.AutoDownload
+	}
+	if req.MinScore != nil {
+		s.cfg.SchedulerMinScore = *req.MinScore
+	}
+	if req.ItemDelaySeconds != nil {
+		s.cfg.SchedulerItemDelaySeconds = *req.ItemDelaySeconds
+	}
+	if req.AutoUpgrade != nil {
+		s.cfg.AutoUpgradeEnabled = *req.AutoUpgrade
+	}
+	if req.KeepOldFiles != nil {
+		s.cfg.UpgradeKeepOldFiles = *req.KeepOldFiles
+	}
+	respCfg := map[string]interface{}{
+		"enabled":            s.cfg.SchedulerEnabled,
+		"interval_hours":     s.cfg.SchedulerIntervalHours,
+		"auto_download":      s.cfg.SchedulerAutoDownload,
+		"min_score":          s.cfg.SchedulerMinScore,
+		"item_delay_seconds": s.cfg.SchedulerItemDelaySeconds,
+		"auto_upgrade":       s.cfg.AutoUpgradeEnabled,
+		"keep_old_files":     s.cfg.UpgradeKeepOldFiles,
+	}
+	s.cfg.Unlock()
+	s.settingsMu.Unlock()
+
+	if len(persist) > 0 {
 		username, _ := r.Context().Value(ctxUsername).(string)
 		s.db.LogActivity(username, "settings_changed", "scheduler", "Scheduler settings updated")
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"success": true,
-		"config": map[string]interface{}{
-			"enabled":            s.cfg.SchedulerEnabled,
-			"interval_hours":     s.cfg.SchedulerIntervalHours,
-			"auto_download":      s.cfg.SchedulerAutoDownload,
-			"min_score":          s.cfg.SchedulerMinScore,
-			"item_delay_seconds": s.cfg.SchedulerItemDelaySeconds,
-			"auto_upgrade":       s.cfg.AutoUpgradeEnabled,
-			"keep_old_files":     s.cfg.UpgradeKeepOldFiles,
-		},
+		"config":  respCfg,
 	})
 }
 

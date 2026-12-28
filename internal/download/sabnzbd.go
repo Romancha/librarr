@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/JeremiahM37/librarr/internal/config"
+	"github.com/JeremiahM37/librarr/internal/netutil"
 )
 
 // SABnzbdClient wraps the SABnzbd API.
@@ -21,10 +22,8 @@ type SABnzbdClient struct {
 // NewSABnzbdClient creates a new SABnzbd API client.
 func NewSABnzbdClient(cfg *config.Config) *SABnzbdClient {
 	return &SABnzbdClient{
-		cfg: cfg,
-		client: &http.Client{
-			Timeout: 15 * time.Second,
-		},
+		cfg:    cfg,
+		client: netutil.NewIntegrationHTTPClient(15 * time.Second),
 	}
 }
 
@@ -67,7 +66,8 @@ type SABnzbdHistoryResponse struct {
 
 // AddNZB sends an NZB URL to SABnzbd for download.
 func (s *SABnzbdClient) AddNZB(nzbURL, title string) (string, error) {
-	if !s.cfg.HasSABnzbd() {
+	sabURL, apiKey, category := s.cfg.SABnzbdConfig()
+	if sabURL == "" || apiKey == "" {
 		return "", fmt.Errorf("SABnzbd not configured")
 	}
 
@@ -75,14 +75,14 @@ func (s *SABnzbdClient) AddNZB(nzbURL, title string) (string, error) {
 		"mode":    {"addurl"},
 		"name":    {nzbURL},
 		"nzbname": {title},
-		"apikey":  {s.cfg.SABnzbdAPIKey},
+		"apikey":  {apiKey},
 		"output":  {"json"},
 	}
-	if s.cfg.SABnzbdCategory != "" {
-		params.Set("cat", s.cfg.SABnzbdCategory)
+	if category != "" {
+		params.Set("cat", category)
 	}
 
-	reqURL := fmt.Sprintf("%s/api?%s", s.cfg.SABnzbdURL, params.Encode())
+	reqURL := fmt.Sprintf("%s/api?%s", sabURL, params.Encode())
 	resp, err := s.client.Get(reqURL)
 	if err != nil {
 		return "", fmt.Errorf("sabnzbd addurl: %w", err)
@@ -118,17 +118,18 @@ func (s *SABnzbdClient) AddNZB(nzbURL, title string) (string, error) {
 
 // GetQueue returns the current download queue.
 func (s *SABnzbdClient) GetQueue() ([]SABnzbdSlot, error) {
-	if !s.cfg.HasSABnzbd() {
+	sabURL, apiKey, _ := s.cfg.SABnzbdConfig()
+	if sabURL == "" || apiKey == "" {
 		return nil, fmt.Errorf("SABnzbd not configured")
 	}
 
 	params := url.Values{
 		"mode":   {"queue"},
-		"apikey": {s.cfg.SABnzbdAPIKey},
+		"apikey": {apiKey},
 		"output": {"json"},
 	}
 
-	reqURL := fmt.Sprintf("%s/api?%s", s.cfg.SABnzbdURL, params.Encode())
+	reqURL := fmt.Sprintf("%s/api?%s", sabURL, params.Encode())
 	resp, err := s.client.Get(reqURL)
 	if err != nil {
 		return nil, err
@@ -149,18 +150,19 @@ func (s *SABnzbdClient) GetQueue() ([]SABnzbdSlot, error) {
 
 // GetHistory returns recent completed downloads.
 func (s *SABnzbdClient) GetHistory(limit int) ([]SABnzbdHistorySlot, error) {
-	if !s.cfg.HasSABnzbd() {
+	sabURL, apiKey, _ := s.cfg.SABnzbdConfig()
+	if sabURL == "" || apiKey == "" {
 		return nil, fmt.Errorf("SABnzbd not configured")
 	}
 
 	params := url.Values{
 		"mode":   {"history"},
-		"apikey": {s.cfg.SABnzbdAPIKey},
+		"apikey": {apiKey},
 		"output": {"json"},
 		"limit":  {fmt.Sprintf("%d", limit)},
 	}
 
-	reqURL := fmt.Sprintf("%s/api?%s", s.cfg.SABnzbdURL, params.Encode())
+	reqURL := fmt.Sprintf("%s/api?%s", sabURL, params.Encode())
 	resp, err := s.client.Get(reqURL)
 	if err != nil {
 		return nil, err
@@ -181,7 +183,8 @@ func (s *SABnzbdClient) GetHistory(limit int) ([]SABnzbdHistorySlot, error) {
 
 // DeleteNZB removes a download from SABnzbd queue.
 func (s *SABnzbdClient) DeleteNZB(nzoID string) error {
-	if !s.cfg.HasSABnzbd() {
+	sabURL, apiKey, _ := s.cfg.SABnzbdConfig()
+	if sabURL == "" || apiKey == "" {
 		return fmt.Errorf("SABnzbd not configured")
 	}
 
@@ -189,11 +192,11 @@ func (s *SABnzbdClient) DeleteNZB(nzoID string) error {
 		"mode":   {"queue"},
 		"name":   {"delete"},
 		"value":  {nzoID},
-		"apikey": {s.cfg.SABnzbdAPIKey},
+		"apikey": {apiKey},
 		"output": {"json"},
 	}
 
-	reqURL := fmt.Sprintf("%s/api?%s", s.cfg.SABnzbdURL, params.Encode())
+	reqURL := fmt.Sprintf("%s/api?%s", sabURL, params.Encode())
 	resp, err := s.client.Get(reqURL)
 	if err != nil {
 		return err
@@ -205,33 +208,43 @@ func (s *SABnzbdClient) DeleteNZB(nzoID string) error {
 
 // Diagnose checks SABnzbd connectivity.
 func (s *SABnzbdClient) Diagnose() map[string]interface{} {
-	if !s.cfg.HasSABnzbd() {
+	sabURL, apiKey, _ := s.cfg.SABnzbdConfig()
+	if sabURL == "" || apiKey == "" {
 		return map[string]interface{}{"success": false, "error": "SABnzbd not configured"}
 	}
 
 	params := url.Values{
 		"mode":   {"version"},
-		"apikey": {s.cfg.SABnzbdAPIKey},
+		"apikey": {apiKey},
 		"output": {"json"},
 	}
 
-	reqURL := fmt.Sprintf("%s/api?%s", s.cfg.SABnzbdURL, params.Encode())
+	reqURL := fmt.Sprintf("%s/api?%s", sabURL, params.Encode())
 	resp, err := s.client.Get(reqURL)
 	if err != nil {
-		return map[string]interface{}{"success": false, "error": err.Error()}
+		return map[string]interface{}{"success": false, "error": netutil.SanitizeSensitiveText(err.Error())}
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != 200 {
 		return map[string]interface{}{"success": false, "error": fmt.Sprintf("HTTP %d", resp.StatusCode)}
 	}
 
 	var result struct {
 		Version string `json:"version"`
+		Status  *bool  `json:"status"`
+		Error   string `json:"error"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
-		return map[string]interface{}{"success": true, "version": string(body)}
+		return map[string]interface{}{"success": false, "error": "unexpected non-JSON response from SABnzbd"}
+	}
+	if result.Status != nil && !*result.Status {
+		errMsg := result.Error
+		if errMsg == "" {
+			errMsg = "SABnzbd rejected request"
+		}
+		return map[string]interface{}{"success": false, "error": errMsg}
 	}
 
 	return map[string]interface{}{

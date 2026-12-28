@@ -1,8 +1,11 @@
 package netutil
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidateIntegrationURL(t *testing.T) {
@@ -18,7 +21,10 @@ func TestValidateIntegrationURL(t *testing.T) {
 		{"private 10.x ok", "http://10.0.0.1/", false},
 		{"private 192.168 ok", "http://192.168.70.100:1111/", false},
 		{"metadata host blocked", "http://metadata.google.internal/", true},
+		{"metadata host trailing dot blocked", "http://metadata.google.internal./", true},
 		{"metadata ip blocked", "http://169.254.169.254/", true},
+		{"aws ipv6 imds blocked", "http://[fd00:ec2::254]/latest/meta-data", true},
+		{"alibaba metadata ip blocked", "http://100.100.100.200/latest/meta-data", true},
 		{"public https", "https://example.com/path", false},
 	}
 	for _, tt := range tests {
@@ -28,6 +34,39 @@ func TestValidateIntegrationURL(t *testing.T) {
 				t.Errorf("ValidateIntegrationURL(%q) error = %v, wantErr %v", tt.url, err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestNewIntegrationHTTPClient_StripsAuthHeadersOnCrossOriginRedirect(t *testing.T) {
+	var gotAPIKey, gotAuth string
+	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAPIKey = r.Header.Get("X-Api-Key")
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer dest.Close()
+
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, dest.URL+"/target", http.StatusFound)
+	}))
+	defer src.Close()
+
+	client := NewIntegrationHTTPClient(5 * time.Second)
+	req, err := http.NewRequest(http.MethodGet, src.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Api-Key", "secret-api-key")
+	req.Header.Set("Authorization", "Bearer secret-token")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("client.Do: %v", err)
+	}
+	resp.Body.Close()
+
+	if gotAPIKey != "" || gotAuth != "" {
+		t.Fatalf("cross-origin redirect leaked credentials: X-Api-Key=%q Authorization=%q", gotAPIKey, gotAuth)
 	}
 }
 

@@ -445,19 +445,19 @@ func TestRemoveTorrentAfterImportDisabled(t *testing.T) {
 func TestActiveTorrentClient(t *testing.T) {
 	cases := []struct {
 		name string
-		cfg  Config
+		cfg  *Config
 		want string
 	}{
-		{"none", Config{}, ""},
-		{"qb only", Config{QBUrl: "http://qb"}, "qbittorrent"},
-		{"transmission only", Config{TransmissionURL: "http://tr"}, "transmission"},
-		{"both default prefers qb", Config{QBUrl: "http://qb", TransmissionURL: "http://tr"}, "qbittorrent"},
-		{"explicit transmission", Config{QBUrl: "http://qb", TransmissionURL: "http://tr", TorrentClient: "transmission"}, "transmission"},
-		{"explicit qb alias", Config{QBUrl: "http://qb", TransmissionURL: "http://tr", TorrentClient: "qbit"}, "qbittorrent"},
-		{"explicit rtorrent", Config{QBUrl: "http://qb", RTorrentURL: "http://rt", TorrentClient: "rtorrent"}, "rtorrent"},
-		{"rtorrent alone", Config{RTorrentURL: "http://rt"}, "rtorrent"},
-		{"explicit rtorrent but unconfigured falls back", Config{QBUrl: "http://qb", TorrentClient: "rtorrent"}, "qbittorrent"},
-		{"explicit transmission but unconfigured falls back", Config{QBUrl: "http://qb", TorrentClient: "transmission"}, "qbittorrent"},
+		{"none", &Config{}, ""},
+		{"qb only", &Config{QBUrl: "http://qb"}, "qbittorrent"},
+		{"transmission only", &Config{TransmissionURL: "http://tr"}, "transmission"},
+		{"both default prefers qb", &Config{QBUrl: "http://qb", TransmissionURL: "http://tr"}, "qbittorrent"},
+		{"explicit transmission", &Config{QBUrl: "http://qb", TransmissionURL: "http://tr", TorrentClient: "transmission"}, "transmission"},
+		{"explicit qb alias", &Config{QBUrl: "http://qb", TransmissionURL: "http://tr", TorrentClient: "qbit"}, "qbittorrent"},
+		{"explicit rtorrent", &Config{QBUrl: "http://qb", RTorrentURL: "http://rt", TorrentClient: "rtorrent"}, "rtorrent"},
+		{"rtorrent alone", &Config{RTorrentURL: "http://rt"}, "rtorrent"},
+		{"explicit rtorrent but unconfigured falls back", &Config{QBUrl: "http://qb", TorrentClient: "rtorrent"}, "qbittorrent"},
+		{"explicit transmission but unconfigured falls back", &Config{QBUrl: "http://qb", TorrentClient: "transmission"}, "qbittorrent"},
 	}
 	for _, c := range cases {
 		if got := c.cfg.ActiveTorrentClient(); got != c.want {
@@ -472,5 +472,97 @@ func TestHasTorrentClient(t *testing.T) {
 	}
 	if !(&Config{TransmissionURL: "http://tr"}).HasTorrentClient() {
 		t.Error("transmission-only config should report a torrent client")
+	}
+}
+
+func TestNormalizeTorrentClient(t *testing.T) {
+	cases := map[string]string{
+		"":               "",
+		"  ":             "",
+		"qbittorrent":    "qbittorrent",
+		"qbit":           "qbittorrent",
+		"QB":             "qbittorrent",
+		"transmission":   "transmission",
+		" Transmission ": "transmission",
+		"rtorrent":       "rtorrent",
+		"deluge":         "",
+		"bogus":          "",
+	}
+	for in, want := range cases {
+		if got := NormalizeTorrentClient(in); got != want {
+			t.Errorf("NormalizeTorrentClient(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestApplyRuntimeStringSettings(t *testing.T) {
+	dir := t.TempDir()
+	settingsPath := dir + "/settings.json"
+	if err := os.WriteFile(settingsPath, []byte(`{"qb_url":"http://from-file:8080"}`), 0600); err != nil {
+		t.Fatalf("write settings file: %v", err)
+	}
+	t.Setenv("SETTINGS_FILE", settingsPath)
+	t.Setenv("QB_URL", "http://from-env:8080")
+	t.Setenv("PROWLARR_URL", "")
+	t.Setenv("ANNAS_ARCHIVE_DOMAIN", "annas-archive.gl")
+
+	cfg := Load()
+	if cfg.QBUrl != "http://from-file:8080" {
+		t.Fatalf("setup: QBUrl = %q, want http://from-file:8080", cfg.QBUrl)
+	}
+
+	applied := cfg.ApplyRuntimeStringSettings(map[string]interface{}{
+		"qb_url":               "192.168.1.50:8080/",
+		"prowlarr_url":         "prowlarr:9696",
+		"prowlarr_api_key":     "secret-key",
+		"torrent_client":       "qbit",
+		"annas_archive_domain": "https://Annas-Archive.ORG/search",
+		"ignored_non_string":   123,
+	})
+
+	if !applied["qb_url"] || !applied["prowlarr_url"] || !applied["torrent_client"] {
+		t.Errorf("expected recognized keys in applied map, got %v", applied)
+	}
+	if applied["ignored_non_string"] {
+		t.Errorf("non-string key should not be marked applied")
+	}
+	if got, _, _ := cfg.QBConfig(); got != "http://192.168.1.50:8080" {
+		t.Errorf("QBUrl = %q, want http://192.168.1.50:8080", got)
+	}
+	if u, k := cfg.ProwlarrConfig(); u != "http://prowlarr:9696" || k != "secret-key" {
+		t.Errorf("ProwlarrConfig = (%q, %q), want (http://prowlarr:9696, secret-key)", u, k)
+	}
+	if cfg.TorrentClient != "qbittorrent" {
+		t.Errorf("TorrentClient = %q, want qbittorrent", cfg.TorrentClient)
+	}
+	if d, _ := cfg.AnnasConfig(); d != "annas-archive.org" {
+		t.Errorf("AnnasArchiveDomain = %q, want annas-archive.org", d)
+	}
+
+	// Clearing a field (including whitespace-only) reverts to the env baseline
+	// captured before settings.json.
+	cfg.ApplyRuntimeStringSettings(map[string]interface{}{
+		"qb_url":               "   ",
+		"prowlarr_url":         "",
+		"annas_archive_domain": "   ",
+	})
+	if got, _, _ := cfg.QBConfig(); got != "http://from-env:8080" {
+		t.Errorf("cleared QBUrl = %q, want env baseline http://from-env:8080", got)
+	}
+	if u, _ := cfg.ProwlarrConfig(); u != "" {
+		t.Errorf("cleared ProwlarrURL = %q, want empty", u)
+	}
+	if d, _ := cfg.AnnasConfig(); d != "annas-archive.gl" {
+		t.Errorf("cleared AnnasArchiveDomain = %q, want env baseline annas-archive.gl", d)
+	}
+}
+
+func TestLoad_NormalizesTorrentClientAlias(t *testing.T) {
+	t.Setenv("SETTINGS_FILE", t.TempDir()+"/settings.json")
+	t.Setenv("TORRENT_CLIENT", "qbit")
+
+	cfg := Load()
+	if cfg.TorrentClient != "qbittorrent" {
+		t.Errorf("Load() TorrentClient = %q, want qbittorrent", cfg.TorrentClient)
 	}
 }

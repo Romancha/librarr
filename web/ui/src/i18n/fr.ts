@@ -190,8 +190,6 @@ export const fr: Record<TranslationKey, Message> = {
   wanted_release: "Version",
   wanted_decision: "Décision",
   settings_saved: "Paramètres enregistrés",
-  settings_saved_restart:
-    "Enregistré. Redémarrez le conteneur pour que les nouvelles URL et les nouveaux identifiants soient pris en compte.",
   s_imports_title: "Téléchargements et importations",
   import_mode: "Mode d'importation",
   import_mode_auto: "Automatique",
@@ -219,6 +217,10 @@ export const fr: Record<TranslationKey, Message> = {
   field_ebook_library_id: "ID de la bibliothèque d'ebooks",
   field_manga_library_id: "ID de la bibliothèque de mangas",
   field_torrent_client: "Client torrent actif",
+  torrent_client_auto: "Automatique",
+  torrent_client_fallback:
+    "{selected} n'est pas configuré ; utilisation de {active}.",
+  torrent_client_unconfigured: "{selected} n'est pas configuré.",
   profile_new: "Nouveau profil",
   profile_builtin: "Intégré",
   profile_upgrades: "Améliorer jusqu'au seuil",

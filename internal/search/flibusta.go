@@ -27,7 +27,7 @@ func NewFlibusta(cfg *config.Config, client *http.Client) *Flibusta {
 
 func (f *Flibusta) Name() string         { return "flibusta" }
 func (f *Flibusta) Label() string        { return "Flibusta" }
-func (f *Flibusta) Enabled() bool        { return f.cfg.FlibustaEnabled && f.cfg.FlibustaURL != "" }
+func (f *Flibusta) Enabled() bool        { return f.cfg.HasFlibusta() }
 func (f *Flibusta) SearchTab() string    { return "main" }
 func (f *Flibusta) DownloadType() string { return "direct" }
 
@@ -58,7 +58,8 @@ var formatPriority = map[string]int{
 }
 
 func (f *Flibusta) Search(ctx context.Context, query string) ([]models.SearchResult, error) {
-	baseURL := strings.TrimRight(f.cfg.FlibustaURL, "/")
+	_, flibustaURL := f.cfg.FlibustaConfig()
+	baseURL := strings.TrimRight(flibustaURL, "/")
 	searchURL := fmt.Sprintf("%s/opds/search?searchType=books&searchTerm=%s",
 		baseURL, url.QueryEscape(query))
 
@@ -203,7 +204,8 @@ func (f *Flibusta) resolveURL(href string) string {
 	if strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "https://") {
 		return href
 	}
-	baseURL := strings.TrimRight(f.cfg.FlibustaURL, "/")
+	_, flibustaURL := f.cfg.FlibustaConfig()
+	baseURL := strings.TrimRight(flibustaURL, "/")
 	return baseURL + href
 }
 

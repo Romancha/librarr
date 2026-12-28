@@ -234,9 +234,11 @@ func (s *Server) createBackupZip(zipPath string) error {
 	// Add settings file if exists.
 	settingsPath := s.cfg.SettingsFile
 	if settingsPath != "" {
+		s.settingsMu.Lock()
 		if _, err := os.Stat(settingsPath); err == nil {
-			addFileToZip(zw, settingsPath, "settings.json")
+			_ = addFileToZip(zw, settingsPath, "settings.json")
 		}
+		s.settingsMu.Unlock()
 	}
 
 	return nil

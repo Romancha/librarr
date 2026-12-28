@@ -149,9 +149,12 @@ func NewAnnasArchive(cfg *config.Config, client *http.Client) *AnnasArchive {
 	return &AnnasArchive{cfg: cfg, client: client}
 }
 
-func (a *AnnasArchive) Name() string         { return "annas" }
-func (a *AnnasArchive) Label() string        { return "Anna's Archive" }
-func (a *AnnasArchive) Enabled() bool        { return a.cfg.AnnasArchiveDomain != "" }
+func (a *AnnasArchive) Name() string  { return "annas" }
+func (a *AnnasArchive) Label() string { return "Anna's Archive" }
+func (a *AnnasArchive) Enabled() bool {
+	domain, _ := a.cfg.AnnasConfig()
+	return domain != ""
+}
 func (a *AnnasArchive) SearchTab() string    { return "main" }
 func (a *AnnasArchive) DownloadType() string { return "direct" }
 
@@ -200,7 +203,8 @@ func (a *AnnasArchive) Search(ctx context.Context, query string) ([]models.Searc
 }
 
 func (a *AnnasArchive) doSearch(ctx context.Context, query, ext string, seenMD5 map[string]bool) ([]models.SearchResult, error) {
-	baseURL := fmt.Sprintf("https://%s/search", a.cfg.AnnasArchiveDomain)
+	domain, _ := a.cfg.AnnasConfig()
+	baseURL := fmt.Sprintf("https://%s/search", domain)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", baseURL, nil)
 	if err != nil {
@@ -316,7 +320,7 @@ func (a *AnnasArchive) doSearch(ctx context.Context, query, ext string, seenMD5 
 			Publisher: publisher,
 			Year:      meta.Year,
 			MD5:       md5,
-			URL:       fmt.Sprintf("https://%s/md5/%s", a.cfg.AnnasArchiveDomain, md5),
+			URL:       fmt.Sprintf("https://%s/md5/%s", domain, md5),
 		})
 	})
 

@@ -67,10 +67,16 @@ func (o *Organizer) placeFile(src, dst string) error {
 	}
 }
 
+func (o *Organizer) fileOrgEnabled() bool {
+	o.cfg.RLock()
+	defer o.cfg.RUnlock()
+	return o.cfg.FileOrgEnabled
+}
+
 // OrganizeEbook moves an ebook file into the organized directory structure: {EbookDir}/{Author}/{Title}/{file}
 // Copies to external libraries are LibraryTargets' job.
 func (o *Organizer) OrganizeEbook(filePath, title, author string) (string, error) {
-	if !o.cfg.FileOrgEnabled {
+	if !o.fileOrgEnabled() {
 		return filePath, nil
 	}
 
@@ -89,7 +95,8 @@ func (o *Organizer) OrganizeEbook(filePath, title, author string) (string, error
 	safeAuthor := sanitizePath(author, 80)
 	safeTitle := sanitizePath(title, 80)
 
-	destDir, err := joinUnder(o.cfg.EbookDir, filepath.Join(safeAuthor, safeTitle))
+	ebookDir, _, _ := o.cfg.LibraryDirs()
+	destDir, err := joinUnder(ebookDir, filepath.Join(safeAuthor, safeTitle))
 	if err != nil {
 		return filePath, err
 	}
@@ -109,7 +116,7 @@ func (o *Organizer) OrganizeEbook(filePath, title, author string) (string, error
 
 // OrganizeAudiobook moves audiobook files into the organized directory structure: {AudiobookDir}/{Author}/{Title}/
 func (o *Organizer) OrganizeAudiobook(filePath, title, author string) (string, error) {
-	if !o.cfg.FileOrgEnabled {
+	if !o.fileOrgEnabled() {
 		return filePath, nil
 	}
 
@@ -129,7 +136,8 @@ func (o *Organizer) OrganizeAudiobook(filePath, title, author string) (string, e
 	safeAuthor := sanitizePath(author, 80)
 	safeTitle := sanitizePath(title, 80)
 
-	destDir, err := joinUnder(o.cfg.AudiobookDir, filepath.Join(safeAuthor, safeTitle))
+	_, audiobookDir, _ := o.cfg.LibraryDirs()
+	destDir, err := joinUnder(audiobookDir, filepath.Join(safeAuthor, safeTitle))
 	if err != nil {
 		return filePath, err
 	}
@@ -155,12 +163,13 @@ func (o *Organizer) OrganizeAudiobook(filePath, title, author string) (string, e
 // OrganizeManga moves manga files into the organized directory structure: {MangaDir}/{Series}/{file}
 // Also copies to KAVITA_MANGA_LIBRARY_PATH if configured.
 func (o *Organizer) OrganizeManga(filePath, seriesTitle string) (string, error) {
-	if !o.cfg.FileOrgEnabled {
+	if !o.fileOrgEnabled() {
 		return filePath, nil
 	}
 
 	safeTitle := cleanSeriesTitle(seriesTitle)
-	destDir, err := joinUnder(o.cfg.MangaDir, safeTitle)
+	_, _, mangaDir := o.cfg.LibraryDirs()
+	destDir, err := joinUnder(mangaDir, safeTitle)
 	if err != nil {
 		return filePath, err
 	}

@@ -4,14 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/JeremiahM37/librarr/internal/config"
 	"github.com/JeremiahM37/librarr/internal/db"
+	"github.com/JeremiahM37/librarr/internal/download"
 	"github.com/JeremiahM37/librarr/internal/search"
 )
 
@@ -354,4 +360,666 @@ func getSettings(t *testing.T, s *Server) map[string]interface{} {
 		t.Fatalf("decode: %v", err)
 	}
 	return body
+}
+
+func postTestEndpoint(t *testing.T, handler func(http.ResponseWriter, *http.Request), path string, payload interface{}) (int, map[string]interface{}) {
+	t.Helper()
+	var body io.Reader
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		body = bytes.NewReader(b)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, body)
+	rr := httptest.NewRecorder()
+	handler(rr, req)
+	var out map[string]interface{}
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode %s (%d): %v — body: %s", path, rr.Code, err, rr.Body.String())
+	}
+	return rr.Code, out
+}
+
+func newMockQBServer(t *testing.T, wantUser, wantPass, version string) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			_ = r.ParseForm()
+			if r.FormValue("username") != wantUser || r.FormValue("password") != wantPass {
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "Fails.")
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "test-sid"})
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "Ok.")
+		case "/api/v2/app/version":
+			if _, err := r.Cookie("SID"); err != nil {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, version)
+		case "/api/v2/torrents/info":
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[]`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+func newMockTransmissionServer(t *testing.T, wantUser, wantPass, version string) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if wantUser != "" || wantPass != "" {
+			u, p, ok := r.BasicAuth()
+			if !ok || u != wantUser || p != wantPass {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+		}
+		if r.Header.Get("X-Transmission-Session-Id") != "sess-123" {
+			w.Header().Set("X-Transmission-Session-Id", "sess-123")
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "session-get":
+			_, _ = fmt.Fprintf(w, `{"result":"success","arguments":{"version":%q}}`, version)
+		case "torrent-get":
+			hits.Add(1)
+			_, _ = io.WriteString(w, `{"result":"success","arguments":{"torrents":[]}}`)
+		default:
+			_, _ = io.WriteString(w, `{"result":"success","arguments":{}}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+func newMockRTorrentServer(t *testing.T, wantUser, wantPass, version string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if wantUser != "" || wantPass != "" {
+			u, p, ok := r.BasicAuth()
+			if !ok || u != wantUser || p != wantPass {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = fmt.Fprintf(w, `<?xml version="1.0"?><methodResponse><params><param><value><string>%s</string></value></param></params></methodResponse>`, version)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func newMockSABnzbdServer(t *testing.T, wantKey, version string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("apikey") != wantKey {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"version":%q}`, version)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestSaveSettings_LiveAppliesIntegrationsAndSwitchesTorrentClient(t *testing.T) {
+	dir := t.TempDir()
+	settingsPath := filepath.Join(dir, "settings.json")
+	cfg := &config.Config{SettingsFile: settingsPath}
+
+	database, err := db.New(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatalf("create test db: %v", err)
+	}
+	t.Cleanup(func() { database.Close() })
+
+	health := search.NewHealthTracker(3, 300)
+	prowlarrMain := search.NewProwlarr(cfg, http.DefaultClient, "main")
+	searchMgr := search.NewManager(cfg, []search.Searcher{prowlarrMain}, health)
+
+	qb := download.NewQBittorrentClient(cfg)
+	trans := download.NewTransmissionClient(cfg)
+	rt := download.NewRTorrentClient(cfg)
+	sab := download.NewSABnzbdClient(cfg)
+	tc := download.SelectTorrentClient(cfg, qb, trans, rt)
+	mgr := download.NewManager(cfg, database, tc, sab, nil, nil, nil, health)
+	watcher := download.NewWatcher(cfg, database, tc, sab, nil, nil, health)
+
+	s := &Server{
+		cfg:          cfg,
+		db:           database,
+		searchMgr:    searchMgr,
+		downloadMgr:  mgr,
+		watcher:      watcher,
+		qb:           qb,
+		transmission: trans,
+		rtorrent:     rt,
+		sab:          sab,
+	}
+
+	if prowlarrMain.Enabled() {
+		t.Fatal("prowlarr should start disabled")
+	}
+	if cfg.ActiveTorrentClient() != "" {
+		t.Fatalf("expected no active torrent client initially, got %q", cfg.ActiveTorrentClient())
+	}
+
+	// Simulate an initial failed qBittorrent login (sets backoff/error) before
+	// configuring the real server, to verify ResetAuth clears it on save.
+	cfg.QBUrl = "http://127.0.0.1:1"
+	_ = qb.Diagnose()
+	cfg.QBUrl = ""
+
+	qbSrv, qbHits := newMockQBServer(t, "admin", "qb-secret", "v4.6.5")
+	transSrv, transHits := newMockTransmissionServer(t, "tr-user", "tr-pass", "4.0.6")
+	rtSrv := newMockRTorrentServer(t, "rt-user", "rt-pass", "0.9.8")
+
+	// 1. Configure qBittorrent live (scheme-less URL to verify normalization too).
+	saveSettings(t, s, map[string]interface{}{
+		"qb_url":  strings.TrimPrefix(qbSrv.URL, "http://"),
+		"qb_user": "admin",
+		"qb_pass": "qb-secret",
+	})
+
+	if got := cfg.ActiveTorrentClient(); got != "qbittorrent" {
+		t.Fatalf("ActiveTorrentClient = %q, want qbittorrent", got)
+	}
+	if diag := qb.Diagnose(); diag["success"] != true {
+		t.Fatalf("qb.Diagnose after live save failed: %v", diag)
+	}
+	_ = mgr.GetDownloads()
+	if qbHits.Load() == 0 {
+		t.Error("download manager did not switch to qBittorrent live")
+	}
+
+	// 2. Configure Transmission and explicitly switch torrent_client live.
+	saveSettings(t, s, map[string]interface{}{
+		"transmission_url":  transSrv.URL,
+		"transmission_user": "tr-user",
+		"transmission_pass": "tr-pass",
+		"torrent_client":    "transmission",
+	})
+	if got := cfg.ActiveTorrentClient(); got != "transmission" {
+		t.Fatalf("ActiveTorrentClient = %q, want transmission", got)
+	}
+	qbBefore := qbHits.Load()
+	_ = mgr.GetDownloads()
+	if transHits.Load() == 0 {
+		t.Error("download manager did not switch to Transmission live")
+	}
+	if qbHits.Load() != qbBefore {
+		t.Error("download manager still called qBittorrent after switching to Transmission")
+	}
+
+	// 3. Configure rTorrent and switch live, then return to automatic ("").
+	saveSettings(t, s, map[string]interface{}{
+		"rtorrent_url":       rtSrv.URL,
+		"rtorrent_user":      "rt-user",
+		"rtorrent_pass":      "rt-pass",
+		"rtorrent_directory": "/downloads",
+		"torrent_client":     "rtorrent",
+	})
+	if got := cfg.ActiveTorrentClient(); got != "rtorrent" {
+		t.Fatalf("ActiveTorrentClient = %q, want rtorrent", got)
+	}
+
+	saveSettings(t, s, map[string]interface{}{"torrent_client": ""})
+	if _, present := readSettingsFile(t, settingsPath)["torrent_client"]; present {
+		t.Error("empty torrent_client should delete override from settings.json")
+	}
+	if got := cfg.ActiveTorrentClient(); got != "qbittorrent" {
+		t.Fatalf("ActiveTorrentClient after auto = %q, want qbittorrent", got)
+	}
+
+	// 4. Configure remaining integrations live without restart.
+	saveSettings(t, s, map[string]interface{}{
+		"prowlarr_url":            "prowlarr:9696",
+		"prowlarr_api_key":        "pk-123",
+		"sabnzbd_url":             "sabnzbd:8080",
+		"sabnzbd_api_key":         "sab-key",
+		"sabnzbd_category":        "books",
+		"abs_url":                 "abs:13378",
+		"abs_token":               "abs-tok",
+		"kavita_url":              "kavita:5000",
+		"kavita_api_key":          "kav-key",
+		"kavita_ebook_library_id": "2",
+		"komga_url":               "komga:25600",
+		"komga_user":              "ku",
+		"komga_pass":              "kp",
+		"calibre_url":             "calibre:8083",
+		"calibre_library_path":    "/calibre",
+	})
+
+	if !prowlarrMain.Enabled() {
+		t.Error("prowlarr searcher should be enabled immediately after live save")
+	}
+	if !cfg.HasSABnzbd() || !cfg.HasAudiobookshelf() || !cfg.HasKavita() || !cfg.HasKomga() || !cfg.HasCalibre() {
+		t.Errorf("expected all integrations enabled live: sab=%v abs=%v kavita=%v komga=%v calibre=%v",
+			cfg.HasSABnzbd(), cfg.HasAudiobookshelf(), cfg.HasKavita(), cfg.HasKomga(), cfg.HasCalibre())
+	}
+
+	// 5. Clearing qb_url disables qBittorrent live and falls back to Transmission.
+	saveSettings(t, s, map[string]interface{}{"qb_url": ""})
+	if cfg.HasQBittorrent() {
+		t.Error("expected qBittorrent disabled after clearing qb_url")
+	}
+	if got := cfg.ActiveTorrentClient(); got != "transmission" {
+		t.Errorf("ActiveTorrentClient after clearing qb_url = %q, want transmission", got)
+	}
+}
+
+func TestTestEndpoints_UseUnsavedFormPayload(t *testing.T) {
+	s, _ := settingsTestServer(t)
+	// Point saved config to dead/different values to prove handlers test the
+	// incoming form payload instead of saved config.
+	s.cfg.QBUrl = "http://127.0.0.1:1"
+	s.cfg.QBUser = "old"
+	s.cfg.QBPass = "saved-qb-pass"
+	s.cfg.TransmissionURL = "http://127.0.0.1:1"
+	s.cfg.RTorrentURL = "http://127.0.0.1:1"
+	s.cfg.SABnzbdURL = "http://127.0.0.1:1"
+	s.cfg.ProwlarrURL = "http://127.0.0.1:1"
+	s.cfg.ProwlarrAPIKey = "saved-prowlarr-key"
+	s.cfg.ABSURL = "http://127.0.0.1:1"
+	s.cfg.ABSToken = "saved-abs-token"
+	s.cfg.KavitaURL = "http://127.0.0.1:1"
+	s.cfg.KavitaUser = "kav-user"
+	s.cfg.KavitaPass = "saved-kav-pass"
+	s.cfg.KavitaAPIKey = "saved-kav-key"
+
+	t.Run("qbittorrent unsaved + scheme-less URL + masked password fallback", func(t *testing.T) {
+		srv, _ := newMockQBServer(t, "form-user", "saved-qb-pass", "v5.0.1")
+		code, resp := postTestEndpoint(t, s.handleTestQBittorrent, "/api/test/qbittorrent", map[string]string{
+			"qb_url":  strings.TrimPrefix(srv.URL, "http://"),
+			"qb_user": "form-user",
+			"qb_pass": maskedValue,
+		})
+		if code != http.StatusOK || resp["success"] != true || resp["version"] != "v5.0.1" {
+			t.Fatalf("got (%d, %v), want success=true version=v5.0.1", code, resp)
+		}
+		// Ensure saved config was NOT mutated by test.
+		if u, _, _ := s.cfg.QBConfig(); u != "http://127.0.0.1:1" {
+			t.Errorf("test mutated saved QBUrl to %q", u)
+		}
+	})
+
+	t.Run("transmission unsaved payload", func(t *testing.T) {
+		srv, _ := newMockTransmissionServer(t, "tuser", "tpass", "4.0.5")
+		code, resp := postTestEndpoint(t, s.handleTestTransmission, "/api/test/transmission", map[string]string{
+			"transmission_url":  srv.URL,
+			"transmission_user": "tuser",
+			"transmission_pass": "tpass",
+		})
+		if code != http.StatusOK || resp["success"] != true || resp["version"] != "4.0.5" {
+			t.Fatalf("got (%d, %v), want success=true version=4.0.5", code, resp)
+		}
+	})
+
+	t.Run("rtorrent unsaved payload", func(t *testing.T) {
+		srv := newMockRTorrentServer(t, "ruser", "rpass", "0.9.8")
+		code, resp := postTestEndpoint(t, s.handleTestRTorrent, "/api/test/rtorrent", map[string]string{
+			"rtorrent_url":  srv.URL,
+			"rtorrent_user": "ruser",
+			"rtorrent_pass": "rpass",
+		})
+		if code != http.StatusOK || resp["success"] != true || resp["version"] != "0.9.8" {
+			t.Fatalf("got (%d, %v), want success=true version=0.9.8", code, resp)
+		}
+	})
+
+	t.Run("sabnzbd unsaved payload", func(t *testing.T) {
+		srv := newMockSABnzbdServer(t, "form-sab-key", "4.3.2")
+		code, resp := postTestEndpoint(t, s.handleTestSABnzbd, "/api/test/sabnzbd", map[string]string{
+			"sabnzbd_url":     srv.URL,
+			"sabnzbd_api_key": "form-sab-key",
+		})
+		if code != http.StatusOK || resp["success"] != true || resp["version"] != "4.3.2" {
+			t.Fatalf("got (%d, %v), want success=true version=4.3.2", code, resp)
+		}
+	})
+
+	t.Run("prowlarr unsaved payload and HTTP error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/health" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if r.Header.Get("X-Api-Key") != "saved-prowlarr-key" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		code, resp := postTestEndpoint(t, s.handleTestProwlarr, "/api/test/prowlarr", map[string]string{
+			"prowlarr_url":     srv.URL,
+			"prowlarr_api_key": maskedValue,
+		})
+		if code != http.StatusOK || resp["success"] != true {
+			t.Fatalf("masked prowlarr test got (%d, %v), want success=true", code, resp)
+		}
+
+		code, resp = postTestEndpoint(t, s.handleTestProwlarr, "/api/test/prowlarr", map[string]string{
+			"prowlarr_url":     srv.URL,
+			"prowlarr_api_key": "wrong-key",
+		})
+		if code != http.StatusOK || resp["success"] != false || resp["error"] != "HTTP 401" {
+			t.Fatalf("bad key prowlarr test got (%d, %v), want success=false error='HTTP 401'", code, resp)
+		}
+	})
+
+	t.Run("audiobookshelf unsaved payload and HTTP error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer saved-abs-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		code, resp := postTestEndpoint(t, s.handleTestAudiobookshelf, "/api/test/audiobookshelf", map[string]string{
+			"abs_url":   srv.URL,
+			"abs_token": maskedValue,
+		})
+		if code != http.StatusOK || resp["success"] != true {
+			t.Fatalf("abs test got (%d, %v), want success=true", code, resp)
+		}
+
+		code, resp = postTestEndpoint(t, s.handleTestAudiobookshelf, "/api/test/audiobookshelf", map[string]string{
+			"abs_url":   srv.URL,
+			"abs_token": "bad-tok",
+		})
+		if code != http.StatusOK || resp["success"] != false || resp["error"] != "HTTP 401" {
+			t.Fatalf("bad abs token got (%d, %v), want success=false error='HTTP 401'", code, resp)
+		}
+	})
+
+	t.Run("kavita clearing api key tests username+password", func(t *testing.T) {
+		k := newKavitaAuthStub(t, "x-api-key", "other-key")
+		code, resp := postTestEndpoint(t, s.handleTestKavita, "/api/test/kavita", map[string]string{
+			"kavita_url":     k.URL,
+			"kavita_user":    "kav-user",
+			"kavita_pass":    maskedValue,
+			"kavita_api_key": "",
+		})
+		if code != http.StatusOK || resp["success"] != true {
+			t.Fatalf("kavita password fallback got (%d, %v), want success=true", code, resp)
+		}
+		k.mu.Lock()
+		logins := k.logins
+		k.mu.Unlock()
+		if logins != 1 {
+			t.Errorf("expected 1 password login when kavita_api_key explicitly cleared, got %d", logins)
+		}
+	})
+}
+
+func TestTestEndpoints_RejectMetadataSSRFAndBadJSON(t *testing.T) {
+	s, _ := settingsTestServer(t)
+	metaURL := "http://169.254.169.254/latest/meta-data"
+
+	cases := []struct {
+		name    string
+		path    string
+		handler func(http.ResponseWriter, *http.Request)
+		payload map[string]string
+	}{
+		{"qbittorrent", "/api/test/qbittorrent", s.handleTestQBittorrent, map[string]string{"qb_url": metaURL}},
+		{"transmission", "/api/test/transmission", s.handleTestTransmission, map[string]string{"transmission_url": metaURL}},
+		{"rtorrent", "/api/test/rtorrent", s.handleTestRTorrent, map[string]string{"rtorrent_url": metaURL}},
+		{"sabnzbd", "/api/test/sabnzbd", s.handleTestSABnzbd, map[string]string{"sabnzbd_url": metaURL, "sabnzbd_api_key": "k"}},
+		{"prowlarr", "/api/test/prowlarr", s.handleTestProwlarr, map[string]string{"prowlarr_url": metaURL, "prowlarr_api_key": "k"}},
+		{"audiobookshelf", "/api/test/audiobookshelf", s.handleTestAudiobookshelf, map[string]string{"abs_url": metaURL, "abs_token": "t"}},
+		{"kavita", "/api/test/kavita", s.handleTestKavita, map[string]string{"kavita_url": metaURL, "kavita_api_key": "k"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/ssrf", func(t *testing.T) {
+			code, resp := postTestEndpoint(t, tc.handler, tc.path, tc.payload)
+			if code != http.StatusBadRequest || resp["success"] != false {
+				t.Errorf("%s SSRF: got (%d, %v), want 400 success=false", tc.name, code, resp)
+			}
+		})
+		t.Run(tc.name+"/bad-json", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader("{bad"))
+			rr := httptest.NewRecorder()
+			tc.handler(rr, req)
+			if rr.Code != http.StatusBadRequest {
+				t.Errorf("%s bad json: got %d, want 400", tc.name, rr.Code)
+			}
+		})
+	}
+}
+
+func TestSaveSettings_ConcurrentReadWriteRace(t *testing.T) {
+	s, _ := settingsTestServer(t)
+	s.qb = download.NewQBittorrentClient(s.cfg)
+	s.transmission = download.NewTransmissionClient(s.cfg)
+	s.rtorrent = download.NewRTorrentClient(s.cfg)
+	s.sab = download.NewSABnzbdClient(s.cfg)
+	health := search.NewHealthTracker(3, 300)
+	s.downloadMgr = download.NewManager(s.cfg, s.db, s.qb, s.sab, nil, nil, nil, health)
+	s.watcher = download.NewWatcher(s.cfg, s.db, s.qb, s.sab, nil, nil, health)
+
+	var wg sync.WaitGroup
+	wg.Add(5)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			client := "qbittorrent"
+			if i%2 == 1 {
+				client = "transmission"
+			}
+			saveSettings(t, s, map[string]interface{}{
+				"qb_url":           fmt.Sprintf("http://qb-%d:8080", i),
+				"transmission_url": fmt.Sprintf("http://tr-%d:9091", i),
+				"prowlarr_url":     fmt.Sprintf("http://pr-%d:9696", i),
+				"torrent_client":   client,
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			saveSettings(t, s, map[string]interface{}{
+				"kavita_url":     fmt.Sprintf("http://kavita-%d:5000", i),
+				"kavita_api_key": "k-key",
+				"abs_url":        fmt.Sprintf("http://abs-%d:13378", i),
+				"abs_token":      "a-tok",
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			body := fmt.Sprintf(`{"enabled":%v,"interval_hours":%d}`, i%2 == 0, 1+(i%12))
+			req := httptest.NewRequest(http.MethodPut, "/api/scheduler/config", strings.NewReader(body))
+			rr := httptest.NewRecorder()
+			s.handleSchedulerConfig(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Errorf("PUT /api/scheduler/config status = %d: %s", rr.Code, rr.Body.String())
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			_ = getSettings(t, s)
+			rr := httptest.NewRecorder()
+			s.handleConfig(rr, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			_, _, _ = s.cfg.QBConfig()
+			_, _, _ = s.cfg.TransmissionConfig()
+			_, _ = s.cfg.ProwlarrConfig()
+			_ = s.cfg.ActiveTorrentClient()
+			_ = s.cfg.EffectiveImportMode()
+			_ = s.imgSrcDirective()
+			_ = s.kavitaPublicURL()
+			_ = s.absPublicURL()
+		}
+	}()
+	wg.Wait()
+
+	// All concurrent writers' disjoint keys must survive in settings.json.
+	final := readSettingsFile(t, s.cfg.SettingsFile)
+	if final["qb_url"] == nil || final["kavita_url"] == nil || final["scheduler_interval_hours"] == nil {
+		t.Fatalf("concurrent saves lost keys in settings.json: %v", final)
+	}
+}
+
+func TestTestEndpoints_RejectRedirectToMetadataSSRF(t *testing.T) {
+	s, _ := settingsTestServer(t)
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	cases := []struct {
+		name    string
+		path    string
+		handler func(http.ResponseWriter, *http.Request)
+		payload map[string]string
+	}{
+		{"prowlarr", "/api/test/prowlarr", s.handleTestProwlarr, map[string]string{"prowlarr_url": redirectSrv.URL, "prowlarr_api_key": "k"}},
+		{"qbittorrent", "/api/test/qbittorrent", s.handleTestQBittorrent, map[string]string{"qb_url": redirectSrv.URL, "qb_user": "u", "qb_pass": "p"}},
+		{"transmission", "/api/test/transmission", s.handleTestTransmission, map[string]string{"transmission_url": redirectSrv.URL}},
+		{"rtorrent", "/api/test/rtorrent", s.handleTestRTorrent, map[string]string{"rtorrent_url": redirectSrv.URL}},
+		{"sabnzbd", "/api/test/sabnzbd", s.handleTestSABnzbd, map[string]string{"sabnzbd_url": redirectSrv.URL, "sabnzbd_api_key": "k"}},
+		{"audiobookshelf", "/api/test/audiobookshelf", s.handleTestAudiobookshelf, map[string]string{"abs_url": redirectSrv.URL, "abs_token": "t"}},
+		{"kavita", "/api/test/kavita", s.handleTestKavita, map[string]string{"kavita_url": redirectSrv.URL, "kavita_api_key": "k"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, resp := postTestEndpoint(t, tc.handler, tc.path, tc.payload)
+			if code != http.StatusOK || resp["success"] != false {
+				t.Fatalf("%s redirect SSRF: got (%d, %v), want 200 success=false", tc.name, code, resp)
+			}
+		})
+	}
+}
+
+func TestTestEndpoints_EmptyBodyFallsBackToSavedConfig(t *testing.T) {
+	s, _ := settingsTestServer(t)
+
+	prowlarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != "saved-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer prowlarrSrv.Close()
+
+	s.cfg.ProwlarrURL = prowlarrSrv.URL
+	s.cfg.ProwlarrAPIKey = "saved-key"
+
+	req := httptest.NewRequest(http.MethodPost, "/api/test/prowlarr", nil)
+	rr := httptest.NewRecorder()
+	s.handleTestProwlarr(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("empty body status = %d, want 200", rr.Code)
+	}
+	var resp map[string]interface{}
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp["success"] != true {
+		t.Fatalf("empty body fallback failed: %v", resp)
+	}
+}
+
+func TestSaveSettings_PreservesCorruptSettingsFile(t *testing.T) {
+	s, path := settingsTestServer(t)
+	corrupt := "{ not valid json"
+	if err := os.WriteFile(path, []byte(corrupt), 0600); err != nil {
+		t.Fatalf("write corrupt file: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"prowlarr_url":"http://prowlarr:9696"}`))
+	rr := httptest.NewRecorder()
+	s.handleSaveSettings(rr, req)
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on corrupt settings.json, got %d (%s)", rr.Code, rr.Body.String())
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read file after failed save: %v", err)
+	}
+	if string(raw) != corrupt {
+		t.Fatalf("corrupt settings.json was overwritten: got %q", string(raw))
+	}
+}
+
+func TestSaveSettings_ResetsTrippedCircuitBreaker(t *testing.T) {
+	s, _ := settingsTestServer(t)
+	health := search.NewHealthTracker(1, 300)
+	prowlarr := search.NewProwlarr(s.cfg, http.DefaultClient, "main")
+	s.searchMgr = search.NewManager(s.cfg, []search.Searcher{prowlarr}, health)
+
+	health.RecordFailure("prowlarr", "connection refused", "search")
+	if health.CanSearch("prowlarr") {
+		t.Fatal("expected prowlarr circuit breaker to be tripped")
+	}
+
+	saveSettings(t, s, map[string]interface{}{
+		"prowlarr_url":     "http://prowlarr:9696",
+		"prowlarr_api_key": "new-key",
+	})
+	if !health.CanSearch("prowlarr") {
+		t.Fatal("expected live Prowlarr settings update to reset tripped circuit breaker")
+	}
+}
+
+func TestSaveSettings_DeletesLegacyAnnasSecretKeyAlias(t *testing.T) {
+	s, path := settingsTestServer(t)
+	if err := os.WriteFile(path, []byte(`{"annas_secret_key":"legacy-secret"}`), 0600); err != nil {
+		t.Fatalf("write legacy settings: %v", err)
+	}
+
+	saveSettings(t, s, map[string]interface{}{"annas_archive_secret_key": ""})
+	saved := readSettingsFile(t, path)
+	if _, exists := saved["annas_secret_key"]; exists {
+		t.Fatalf("legacy annas_secret_key was not removed when clearing annas_archive_secret_key: %v", saved)
+	}
+}
+
+func TestGetSettings_CanonicalizesTorrentClientAlias(t *testing.T) {
+	s, path := settingsTestServer(t)
+	if err := os.WriteFile(path, []byte(`{"torrent_client":"qbit"}`), 0600); err != nil {
+		t.Fatalf("write settings file: %v", err)
+	}
+
+	got := getSettings(t, s)
+	if got["torrent_client"] != "qbittorrent" {
+		t.Errorf("GET /api/settings torrent_client = %v, want qbittorrent", got["torrent_client"])
+	}
 }

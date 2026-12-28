@@ -46,7 +46,7 @@ type RTorrentClient struct {
 func NewRTorrentClient(cfg *config.Config) *RTorrentClient {
 	return &RTorrentClient{
 		cfg:            cfg,
-		client:         &http.Client{Timeout: 30 * time.Second},
+		client:         netutil.NewIntegrationHTTPClient(30 * time.Second),
 		fetcher:        NewQBittorrentClient(cfg),
 		verifyTimeout:  25 * time.Second,
 		verifyInterval: 500 * time.Millisecond,
@@ -107,7 +107,8 @@ func (r *RTorrentClient) loadCommands(category string) []interface{} {
 		// ruTorrent stores labels URL-encoded, and d.custom1 is that same field.
 		commands = append(commands, `d.custom1.set=`+rtorrentQuote(url.PathEscape(category)))
 	}
-	if dir := r.cfg.RTorrentDirectory; dir != "" {
+	_, _, _, dir := r.cfg.RTorrentConfig()
+	if dir != "" {
 		commands = append(commands, `d.directory.set=`+rtorrentQuote(dir))
 	}
 	return commands
@@ -315,6 +316,7 @@ func (r *RTorrentClient) localPayload(row rtorrentRow) string {
 	if name == "" || name == "." || name == ".." || name == "/" {
 		return ""
 	}
+	r.cfg.RLock()
 	incoming := r.cfg.IncomingDir
 	switch {
 	case row.label == r.cfg.QBAudiobookCategory && r.cfg.QBAudiobookSavePath != "":
@@ -322,6 +324,7 @@ func (r *RTorrentClient) localPayload(row rtorrentRow) string {
 	case row.label == r.cfg.QBMangaCategory && r.cfg.MangaIncomingDir != "":
 		incoming = r.cfg.MangaIncomingDir
 	}
+	r.cfg.RUnlock()
 	if incoming == "" {
 		return ""
 	}
@@ -346,10 +349,15 @@ func (r *RTorrentClient) Diagnose() map[string]interface{} {
 
 // endpoint returns the XML-RPC URL. A URL with no path means the conventional /RPC2.
 func (r *RTorrentClient) endpoint() string {
-	if u, err := url.Parse(r.cfg.RTorrentURL); err == nil && (u.Path == "" || u.Path == "/") {
-		return strings.TrimRight(r.cfg.RTorrentURL, "/") + "/RPC2"
+	rtURL, _, _, _ := r.cfg.RTorrentConfig()
+	return rtorrentEndpoint(rtURL)
+}
+
+func rtorrentEndpoint(rtURL string) string {
+	if u, err := url.Parse(rtURL); err == nil && (u.Path == "" || u.Path == "/") {
+		return strings.TrimRight(rtURL, "/") + "/RPC2"
 	}
-	return r.cfg.RTorrentURL
+	return rtURL
 }
 
 // call performs one XML-RPC call and returns its decoded value.
@@ -358,13 +366,17 @@ func (r *RTorrentClient) call(method string, params ...interface{}) (interface{}
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest(http.MethodPost, r.endpoint(), bytes.NewReader(body))
+	rtURL, rtUser, rtPass, _ := r.cfg.RTorrentConfig()
+	if rtURL == "" {
+		return nil, errors.New("rtorrent not configured")
+	}
+	req, err := http.NewRequest(http.MethodPost, rtorrentEndpoint(rtURL), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "text/xml")
-	if r.cfg.RTorrentUser != "" {
-		req.SetBasicAuth(r.cfg.RTorrentUser, r.cfg.RTorrentPass)
+	if rtUser != "" {
+		req.SetBasicAuth(rtUser, rtPass)
 	}
 
 	r.mu.Lock()

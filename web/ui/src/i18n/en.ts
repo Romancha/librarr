@@ -194,8 +194,6 @@ export const en = {
   wanted_release: "Release",
   wanted_decision: "Decision",
   settings_saved: "Settings saved",
-  settings_saved_restart:
-    "Saved. Restart the container for new URLs/credentials to take effect.",
   s_imports_title: "Downloads and imports",
   import_mode: "Import mode",
   import_mode_auto: "Automatic",
@@ -223,6 +221,9 @@ export const en = {
   field_ebook_library_id: "Ebook library ID",
   field_manga_library_id: "Manga library ID",
   field_torrent_client: "Active torrent client",
+  torrent_client_auto: "Automatic",
+  torrent_client_fallback: "{selected} is not configured; using {active}.",
+  torrent_client_unconfigured: "{selected} is not configured.",
   profile_new: "New profile",
   profile_builtin: "Built-in",
   profile_upgrades: "Upgrade until cutoff",

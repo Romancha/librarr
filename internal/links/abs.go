@@ -27,10 +27,11 @@ type absItemsPage struct {
 // for audiobooks and ABS_EBOOK_LIBRARY_ID for ebooks. Audiobookshelf reports
 // each item's path relative to its library folder.
 func (s *Syncer) absEntries(ctx context.Context) ([]entry, error) {
+	_, _, libID, ebookLibID, _ := s.cfg.ABSConfig()
 	var entries []entry
 	for _, lib := range []struct{ id, mediaType string }{
-		{s.cfg.ABSLibraryID, "audiobook"},
-		{s.cfg.ABSEbookLibraryID, "ebook"},
+		{libID, "audiobook"},
+		{ebookLibID, "ebook"},
 	} {
 		if lib.id == "" {
 			continue
@@ -66,17 +67,18 @@ func (s *Syncer) absEntries(ctx context.Context) ([]entry, error) {
 
 // absJSON fetches one page of a library's items. Audiobookshelf pages from 0.
 func (s *Syncer) absJSON(ctx context.Context, libraryID string, page int, out *absItemsPage) error {
+	absURL, absToken, _, _, _ := s.cfg.ABSConfig()
 	q := url.Values{
 		"page":     {strconv.Itoa(page)},
 		"limit":    {strconv.Itoa(absPageSize)},
 		"minified": {"1"},
 	}
-	apiURL := fmt.Sprintf("%s/api/libraries/%s/items?%s", s.cfg.ABSURL, url.PathEscape(libraryID), q.Encode())
+	apiURL := fmt.Sprintf("%s/api/libraries/%s/items?%s", absURL, url.PathEscape(libraryID), q.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+s.cfg.ABSToken)
+	req.Header.Set("Authorization", "Bearer "+absToken)
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return err

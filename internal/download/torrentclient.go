@@ -42,14 +42,22 @@ var (
 // config.ActiveTorrentClient (explicit TORRENT_CLIENT override, else
 // qBittorrent-preferred auto-detect).
 func SelectTorrentClient(cfg *config.Config, qb *QBittorrentClient, tr *TransmissionClient, rt *RTorrentClient) TorrentClient {
-	switch cfg.ActiveTorrentClient() {
-	case "qbittorrent":
-		return qb
-	case "transmission":
-		return tr
-	case "rtorrent":
-		return rt
-	default:
+	if cfg == nil {
 		return nil
 	}
+	switch cfg.ActiveTorrentClient() {
+	case "qbittorrent":
+		if qb != nil {
+			return qb
+		}
+	case "transmission":
+		if tr != nil {
+			return tr
+		}
+	case "rtorrent":
+		if rt != nil {
+			return rt
+		}
+	}
+	return nil
 }

@@ -258,10 +258,18 @@ func (s *Server) serveLibraryFile(w http.ResponseWriter, r *http.Request, id int
 		http.Error(w, "File not found on disk", http.StatusNotFound)
 		return
 	}
+	realPath, err = filepath.Abs(realPath)
+	if err != nil {
+		http.Error(w, "File not found on disk", http.StatusNotFound)
+		return
+	}
 
 	// Validate the file is within an allowed directory.
+	s.cfg.RLock()
+	allowedDirs := []string{s.cfg.EbookDir, s.cfg.AudiobookDir, s.cfg.MangaDir, s.cfg.IncomingDir, s.cfg.MangaIncomingDir}
+	s.cfg.RUnlock()
 	allowed := false
-	for _, dir := range []string{s.cfg.EbookDir, s.cfg.AudiobookDir, s.cfg.MangaDir, s.cfg.IncomingDir, s.cfg.MangaIncomingDir} {
+	for _, dir := range allowedDirs {
 		if dir == "" {
 			continue
 		}

@@ -30,6 +30,9 @@ type QBittorrentClient struct {
 	client         *http.Client
 	mu             sync.Mutex
 	authenticated  bool
+	authURL        string
+	authUser       string
+	authPass       string
 	cookies        []*http.Cookie
 	banUntil       time.Time
 	nextLogin      time.Time
@@ -67,7 +70,8 @@ func NewQBittorrentClient(cfg *config.Config) *QBittorrentClient {
 	return &QBittorrentClient{
 		cfg: cfg,
 		client: &http.Client{
-			Timeout: 15 * time.Second,
+			Timeout:   15 * time.Second,
+			Transport: netutil.NewIntegrationTransport(),
 			// Do not follow redirects automatically for cookie handling.
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return http.ErrUseLastResponse
@@ -80,6 +84,22 @@ func NewQBittorrentClient(cfg *config.Config) *QBittorrentClient {
 	}
 }
 
+// ResetAuth clears cached session cookies and login backoff so updated
+// credentials or URL take effect immediately.
+func (q *QBittorrentClient) ResetAuth() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.authenticated = false
+	q.authURL = ""
+	q.authUser = ""
+	q.authPass = ""
+	q.cookies = nil
+	q.banUntil = time.Time{}
+	q.nextLogin = time.Time{}
+	q.backoffSec = 3
+	q.lastError = ""
+}
+
 // Login authenticates with qBittorrent.
 func (q *QBittorrentClient) Login() error {
 	q.mu.Lock()
@@ -88,7 +108,8 @@ func (q *QBittorrentClient) Login() error {
 }
 
 func (q *QBittorrentClient) login() error {
-	if !q.cfg.HasQBittorrent() {
+	qbURL, qbUser, qbPass := q.cfg.QBConfig()
+	if qbURL == "" {
 		return fmt.Errorf("qBittorrent not configured")
 	}
 
@@ -98,23 +119,23 @@ func (q *QBittorrentClient) login() error {
 	}
 
 	data := url.Values{
-		"username": {q.cfg.QBUser},
-		"password": {q.cfg.QBPass},
+		"username": {qbUser},
+		"password": {qbPass},
 	}
 
-	resp, err := q.client.PostForm(q.cfg.QBUrl+"/api/v2/auth/login", data)
+	resp, err := q.client.PostForm(qbURL+"/api/v2/auth/login", data)
 	if err != nil {
 		q.scheduleBackoff()
 		return fmt.Errorf("qbittorrent login: %w", err)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if err != nil {
 		q.scheduleBackoff()
 		return fmt.Errorf("read qBittorrent login response: %w", err)
 	}
-	bodyStr := string(body)
+	bodyStr := strings.TrimSpace(string(body))
 
 	if strings.Contains(strings.ToLower(bodyStr), "banned") {
 		q.banUntil = now.Add(60 * time.Second)
@@ -142,11 +163,17 @@ func (q *QBittorrentClient) login() error {
 		if bodyStr == "" {
 			return fmt.Errorf("login failed: HTTP %d", resp.StatusCode)
 		}
+		if len(bodyStr) > 200 {
+			bodyStr = bodyStr[:200]
+		}
 		return fmt.Errorf("login failed: %s", bodyStr)
 	}
 
 	q.cookies = cookies
 	q.authenticated = true
+	q.authURL = qbURL
+	q.authUser = qbUser
+	q.authPass = qbPass
 	q.backoffSec = 3
 	q.nextLogin = time.Time{}
 	q.lastError = ""
@@ -162,8 +189,13 @@ func (q *QBittorrentClient) scheduleBackoff() {
 }
 
 func (q *QBittorrentClient) ensureAuth() error {
+	qbURL, qbUser, qbPass := q.cfg.QBConfig()
 	if q.authenticated {
-		return nil
+		if q.authURL == qbURL && q.authUser == qbUser && q.authPass == qbPass {
+			return nil
+		}
+		q.authenticated = false
+		q.cookies = nil
 	}
 	if time.Now().Before(q.banUntil) {
 		return fmt.Errorf("qBittorrent login cooldown active")
@@ -186,19 +218,20 @@ func (q *QBittorrentClient) doRequestContext(ctx context.Context, method, path s
 		return nil, err
 	}
 
+	qbURL, _, _ := q.cfg.QBConfig()
 	var resp *http.Response
 	var err error
 
 	for attempt := 0; attempt < 2; attempt++ {
 		var req *http.Request
 		if method == "POST" && data != nil {
-			req, err = http.NewRequest(method, q.cfg.QBUrl+path, strings.NewReader(data.Encode()))
+			req, err = http.NewRequest(method, qbURL+path, strings.NewReader(data.Encode()))
 			if err != nil {
 				return nil, err
 			}
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		} else {
-			req, err = http.NewRequest(method, q.cfg.QBUrl+path, nil)
+			req, err = http.NewRequest(method, qbURL+path, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -223,6 +256,7 @@ func (q *QBittorrentClient) doRequestContext(ctx context.Context, method, path s
 			if err := q.login(); err != nil {
 				return nil, err
 			}
+			qbURL, _, _ = q.cfg.QBConfig()
 			continue
 		}
 		break
@@ -411,10 +445,11 @@ func (q *QBittorrentClient) doMultipartRequest(path, contentType string, body []
 		return nil, err
 	}
 
+	qbURL, _, _ := q.cfg.QBConfig()
 	var resp *http.Response
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
-		req, reqErr := http.NewRequest("POST", q.cfg.QBUrl+path, bytes.NewReader(body))
+		req, reqErr := http.NewRequest("POST", qbURL+path, bytes.NewReader(body))
 		if reqErr != nil {
 			return nil, reqErr
 		}
@@ -433,6 +468,7 @@ func (q *QBittorrentClient) doMultipartRequest(path, contentType string, body []
 			if err := q.login(); err != nil {
 				return nil, err
 			}
+			qbURL, _, _ = q.cfg.QBConfig()
 			continue
 		}
 		break
@@ -485,22 +521,30 @@ type fetchedTorrent struct {
 // but it can fetch public tracker URLs (e.g. Nyaa) itself, so those are passed
 // through unchanged and never receive the Prowlarr API key.
 func (q *QBittorrentClient) isProwlarrTorrentURL(rawURL string) bool {
-	if q.cfg == nil || q.cfg.ProwlarrURL == "" {
+	if q.cfg == nil {
 		return false
 	}
-	_, err := netutil.ValidateSameOriginHTTPURL(rawURL, q.cfg.ProwlarrURL)
+	prowlarrURL, _ := q.cfg.ProwlarrConfig()
+	if prowlarrURL == "" {
+		return false
+	}
+	_, err := netutil.ValidateSameOriginHTTPURL(rawURL, prowlarrURL)
 	return err == nil
 }
 
 func (q *QBittorrentClient) fetchTorrent(rawURL string) (fetchedTorrent, error) {
-	if q.cfg == nil || q.cfg.ProwlarrURL == "" {
+	if q.cfg == nil {
 		return fetchedTorrent{}, fmt.Errorf("Prowlarr URL is not configured")
 	}
-	u, err := netutil.ValidateSameOriginHTTPURL(rawURL, q.cfg.ProwlarrURL)
+	prowlarrURL, _ := q.cfg.ProwlarrConfig()
+	if prowlarrURL == "" {
+		return fetchedTorrent{}, fmt.Errorf("Prowlarr URL is not configured")
+	}
+	u, err := netutil.ValidateSameOriginHTTPURL(rawURL, prowlarrURL)
 	if err != nil {
 		return fetchedTorrent{}, fmt.Errorf("torrent URL rejected: %w", err)
 	}
-	base, err := netutil.ValidateSameOriginHTTPURL(q.cfg.ProwlarrURL, q.cfg.ProwlarrURL)
+	base, err := netutil.ValidateSameOriginHTTPURL(prowlarrURL, prowlarrURL)
 	if err != nil {
 		return fetchedTorrent{}, fmt.Errorf("configured Prowlarr URL invalid: %w", err)
 	}
@@ -541,7 +585,7 @@ func (q *QBittorrentClient) fetchTorrent(rawURL string) (fetchedTorrent, error) 
 
 			if _, err := netutil.ValidateSameOriginHTTPURL(
 				req.URL.String(),
-				q.cfg.ProwlarrURL,
+				prowlarrURL,
 			); err != nil {
 				req.Header.Del("X-Api-Key")
 				return fmt.Errorf("torrent redirect rejected: %w", err)
@@ -594,15 +638,20 @@ func (q *QBittorrentClient) fetchTorrent(rawURL string) (fetchedTorrent, error) 
 }
 
 func (q *QBittorrentClient) applyProwlarrAuth(req *http.Request) {
-	if q.cfg == nil || q.cfg.ProwlarrAPIKey == "" {
+	if q.cfg == nil {
 		req.Header.Del("X-Api-Key")
 		return
 	}
-	if _, err := netutil.ValidateSameOriginHTTPURL(req.URL.String(), q.cfg.ProwlarrURL); err != nil {
+	prowlarrURL, prowlarrAPIKey := q.cfg.ProwlarrConfig()
+	if prowlarrAPIKey == "" {
 		req.Header.Del("X-Api-Key")
 		return
 	}
-	req.Header.Set("X-Api-Key", q.cfg.ProwlarrAPIKey)
+	if _, err := netutil.ValidateSameOriginHTTPURL(req.URL.String(), prowlarrURL); err != nil {
+		req.Header.Del("X-Api-Key")
+		return
+	}
+	req.Header.Set("X-Api-Key", prowlarrAPIKey)
 }
 
 func validateTorrentBytes(contentType string, body []byte) (string, error) {
@@ -1044,7 +1093,8 @@ func (q *QBittorrentClient) DeleteTorrent(hash string, deleteFiles bool) error {
 
 // Diagnose checks qBittorrent connectivity and authentication.
 func (q *QBittorrentClient) Diagnose() map[string]interface{} {
-	if !q.cfg.HasQBittorrent() {
+	qbURL, _, _ := q.cfg.QBConfig()
+	if qbURL == "" {
 		return map[string]interface{}{"success": false, "error": "qBittorrent not configured"}
 	}
 
@@ -1052,24 +1102,41 @@ func (q *QBittorrentClient) Diagnose() map[string]interface{} {
 	defer q.mu.Unlock()
 
 	if err := q.ensureAuth(); err != nil {
-		return map[string]interface{}{"success": false, "error": err.Error()}
+		return map[string]interface{}{"success": false, "error": netutil.SanitizeSensitiveText(err.Error())}
 	}
 
-	req, err := http.NewRequest("GET", q.cfg.QBUrl+"/api/v2/app/version", nil)
-	if err != nil {
-		return map[string]interface{}{"success": false, "error": "invalid qBittorrent URL"}
-	}
-	for _, c := range q.cookies {
-		req.AddCookie(c)
-	}
+	var resp *http.Response
+	for attempt := 0; attempt < 2; attempt++ {
+		qbURL, _, _ = q.cfg.QBConfig()
+		if qbURL == "" {
+			return map[string]interface{}{"success": false, "error": "qBittorrent not configured"}
+		}
+		req, err := http.NewRequest("GET", qbURL+"/api/v2/app/version", nil)
+		if err != nil {
+			return map[string]interface{}{"success": false, "error": "invalid qBittorrent URL"}
+		}
+		for _, c := range q.cookies {
+			req.AddCookie(c)
+		}
 
-	resp, err := q.client.Do(req)
-	if err != nil {
-		return map[string]interface{}{"success": false, "error": err.Error()}
+		resp, err = q.client.Do(req)
+		if err != nil {
+			return map[string]interface{}{"success": false, "error": netutil.SanitizeSensitiveText(err.Error())}
+		}
+		if resp.StatusCode == http.StatusForbidden && attempt == 0 {
+			resp.Body.Close()
+			q.authenticated = false
+			q.cookies = nil
+			if err := q.login(); err != nil {
+				return map[string]interface{}{"success": false, "error": netutil.SanitizeSensitiveText(err.Error())}
+			}
+			continue
+		}
+		break
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if err != nil {
 		return map[string]interface{}{"success": false, "error": "read qBittorrent version response failed"}
 	}

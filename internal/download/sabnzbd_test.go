@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/JeremiahM37/librarr/internal/config"
@@ -131,6 +132,57 @@ func TestSABnzbdClient_Diagnose(t *testing.T) {
 		}
 		if result["version"] != "3.7.2" {
 			t.Errorf("expected version 3.7.2, got %v", result["version"])
+		}
+	})
+
+	t.Run("redacts apikey on connection error", func(t *testing.T) {
+		const secret = "super-secret-sab-key-999"
+		cfg := &config.Config{SABnzbdURL: "http://127.0.0.1:1", SABnzbdAPIKey: secret}
+		sab := NewSABnzbdClient(cfg)
+
+		result := sab.Diagnose()
+		if result["success"] != false {
+			t.Fatalf("expected failure, got %v", result)
+		}
+		if errMsg, _ := result["error"].(string); strings.Contains(errMsg, secret) {
+			t.Fatalf("Diagnose leaked apikey in error: %q", errMsg)
+		}
+	})
+
+	t.Run("rejects non-JSON 200 body without echoing it", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("SECRET_CLOUD_METADATA_TOKEN"))
+		}))
+		defer server.Close()
+
+		cfg := &config.Config{SABnzbdURL: server.URL, SABnzbdAPIKey: "key"}
+		sab := NewSABnzbdClient(cfg)
+
+		result := sab.Diagnose()
+		if result["success"] != false {
+			t.Fatalf("expected non-JSON 200 to fail Diagnose, got %v", result)
+		}
+		if errMsg, _ := result["error"].(string); strings.Contains(errMsg, "SECRET_CLOUD_METADATA_TOKEN") {
+			t.Fatalf("Diagnose leaked raw response body: %q", errMsg)
+		}
+	})
+
+	t.Run("rejects JSON status false error", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"status": false,
+				"error":  "API Key Incorrect",
+			})
+		}))
+		defer server.Close()
+
+		cfg := &config.Config{SABnzbdURL: server.URL, SABnzbdAPIKey: "wrong"}
+		sab := NewSABnzbdClient(cfg)
+
+		result := sab.Diagnose()
+		if result["success"] != false || result["error"] != "API Key Incorrect" {
+			t.Fatalf("expected status=false failure, got %v", result)
 		}
 	})
 }

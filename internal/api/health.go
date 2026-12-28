@@ -96,24 +96,38 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return map[string]interface{}{"configured": true, "url": url}
 	}
 
+	prowlarrURL, prowlarrKey := s.cfg.ProwlarrConfig()
+	qbURL, _, _ := s.cfg.QBConfig()
+	transURL, _, _ := s.cfg.TransmissionConfig()
+	rtURL, _, _, _ := s.cfg.RTorrentConfig()
+	sabURL, sabKey, _ := s.cfg.SABnzbdConfig()
+	absURL, absToken, _, _, absPublicURL := s.cfg.ABSConfig()
+	kavitaURL, kavitaUser, kavitaPass, kavitaAPIKey, _, _, kavitaPublicURL := s.cfg.KavitaConfig()
+	s.cfg.RLock()
+	fileOrgEnabled := s.cfg.FileOrgEnabled
+	torznabEnabled := s.cfg.TorznabAPIKey != ""
+	webNovelEnabled := s.cfg.WebNovelEnabled
+	mangaDexEnabled := s.cfg.MangaDexEnabled
+	s.cfg.RUnlock()
+
 	resp := map[string]interface{}{
-		"prowlarr":            configObj(s.cfg.HasProwlarr(), s.cfg.ProwlarrURL),
-		"qbittorrent":         configObj(s.cfg.HasQBittorrent(), s.cfg.QBUrl),
-		"transmission":        configObj(s.cfg.HasTransmission(), s.cfg.TransmissionURL),
-		"rtorrent":            configObj(s.cfg.HasRTorrent(), s.cfg.RTorrentURL),
+		"prowlarr":            configObj(prowlarrURL != "" && prowlarrKey != "", prowlarrURL),
+		"qbittorrent":         configObj(qbURL != "", qbURL),
+		"transmission":        configObj(transURL != "", transURL),
+		"rtorrent":            configObj(rtURL != "", rtURL),
 		"torrent_client":      s.cfg.ActiveTorrentClient(),
-		"audiobookshelf":      s.cfg.HasAudiobookshelf(),
-		"kavita":              s.cfg.HasKavita(),
+		"audiobookshelf":      absURL != "" && absToken != "",
+		"kavita":              kavitaURL != "" && (kavitaAPIKey != "" || (kavitaUser != "" && kavitaPass != "")),
 		"calibre":             s.cfg.HasCalibre(),
 		"komga":               s.cfg.HasKomga(),
-		"sabnzbd":             configObj(s.cfg.HasSABnzbd(), s.cfg.SABnzbdURL),
-		"file_org_enabled":    s.cfg.FileOrgEnabled,
+		"sabnzbd":             configObj(sabURL != "" && sabKey != "", sabURL),
+		"file_org_enabled":    fileOrgEnabled,
 		"import_mode":         s.cfg.EffectiveImportMode(),
-		"torznab_enabled":     s.cfg.TorznabAPIKey != "",
+		"torznab_enabled":     torznabEnabled,
 		"rate_limit_enabled":  s.cfg.RateLimitEnabled,
 		"metrics_enabled":     s.cfg.MetricsEnabled,
-		"webnovel_enabled":    s.cfg.WebNovelEnabled,
-		"mangadex_enabled":    s.cfg.MangaDexEnabled,
+		"webnovel_enabled":    webNovelEnabled,
+		"mangadex_enabled":    mangaDexEnabled,
 		"audiobooks":          hasAudiobookSearch,
 		"foreign_lang_filter": s.searchMgr.ForeignLangFilterEnabled(),
 		"flibusta_enabled":    s.cfg.HasFlibusta(),
@@ -141,16 +155,16 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		resp["current_role"] = role
 	}
 
-	if s.cfg.KavitaPublicURL != "" {
-		resp["kavita_url"] = s.cfg.KavitaPublicURL
-	} else if s.cfg.KavitaURL != "" {
-		resp["kavita_url"] = s.cfg.KavitaURL
+	if kavitaPublicURL != "" {
+		resp["kavita_url"] = kavitaPublicURL
+	} else if kavitaURL != "" {
+		resp["kavita_url"] = kavitaURL
 	}
 
-	if s.cfg.ABSPublicURL != "" {
-		resp["audiobookshelf_url"] = s.cfg.ABSPublicURL
-	} else if s.cfg.ABSURL != "" {
-		resp["audiobookshelf_url"] = s.cfg.ABSURL
+	if absPublicURL != "" {
+		resp["audiobookshelf_url"] = absPublicURL
+	} else if absURL != "" {
+		resp["audiobookshelf_url"] = absURL
 	}
 
 	writeJSON(w, http.StatusOK, resp)

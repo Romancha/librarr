@@ -59,12 +59,12 @@ func main() {
 	// Anna's Archive (primary source).
 	sources = append(sources, search.NewAnnasArchive(cfg, httpClient))
 
-	// Prowlarr (ebooks, audiobooks, manga).
-	if cfg.HasProwlarr() {
-		sources = append(sources, search.NewProwlarr(cfg, httpClient, "main"))
-		sources = append(sources, search.NewProwlarr(cfg, httpClient, "audiobook"))
-		sources = append(sources, search.NewProwlarr(cfg, httpClient, "manga"))
-	}
+	// Prowlarr (ebooks, audiobooks, manga). Always registered — Enabled()
+	// checks cfg.HasProwlarr() dynamically so configuring it from the UI takes
+	// effect without restarting.
+	sources = append(sources, search.NewProwlarr(cfg, httpClient, "main"))
+	sources = append(sources, search.NewProwlarr(cfg, httpClient, "audiobook"))
+	sources = append(sources, search.NewProwlarr(cfg, httpClient, "manga"))
 
 	// AudioBookBay (always enabled for audiobook search).
 	sources = append(sources, search.NewAudioBookBay(cfg, httpClient))
@@ -145,6 +145,7 @@ func main() {
 
 	// Create HTTP server (also initializes webhook sender, scheduler, series detector).
 	server := api.NewServer(cfg, database, searchMgr, downloadMgr, qb, transmission, rtorrent, sab, organizer, targets)
+	server.SetWatcher(watcher)
 
 	// Start scheduled search goroutine.
 	go server.StartScheduler(ctx)

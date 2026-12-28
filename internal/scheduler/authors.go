@@ -71,7 +71,10 @@ func (am *AuthorMonitor) SetOpenLibraryURL(u string) {
 
 // CheckAuthors checks every monitored author whose interval has elapsed.
 func (am *AuthorMonitor) CheckAuthors() {
-	if !am.cfg.AuthorMonitorEnabled {
+	am.cfg.RLock()
+	enabled := am.cfg.AuthorMonitorEnabled
+	am.cfg.RUnlock()
+	if !enabled {
 		return
 	}
 

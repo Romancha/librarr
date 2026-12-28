@@ -25,14 +25,16 @@ func (s *Server) libraryItemsJSON(items []models.LibraryItem) []map[string]inter
 		slog.Warn("library links unavailable", "error", err)
 		return out
 	}
+	kavitaBase := s.kavitaPublicURL()
+	absBase := s.absPublicURL()
 	for i, item := range items {
 		for _, link := range stored[item.ID] {
 			var base, key string
 			switch link.Service {
 			case links.ServiceKavita:
-				base, key = s.kavitaPublicURL(), "kavita_url"
+				base, key = kavitaBase, "kavita_url"
 			case links.ServiceABS:
-				base, key = s.absPublicURL(), "abs_url"
+				base, key = absBase, "abs_url"
 			}
 			if base == "" {
 				continue
@@ -49,23 +51,25 @@ func (s *Server) libraryItemsJSON(items []models.LibraryItem) []map[string]inter
 // kavitaPublicURL is the Kavita base URL browsers use, or "" when Kavita is
 // not configured.
 func (s *Server) kavitaPublicURL() string {
-	if !s.cfg.HasKavita() {
+	url, user, pass, apiKey, _, _, publicURL := s.cfg.KavitaConfig()
+	if url == "" || (apiKey == "" && (user == "" || pass == "")) {
 		return ""
 	}
-	if s.cfg.KavitaPublicURL != "" {
-		return s.cfg.KavitaPublicURL
+	if publicURL != "" {
+		return publicURL
 	}
-	return s.cfg.KavitaURL
+	return url
 }
 
 // absPublicURL is the Audiobookshelf base URL browsers use, or "" when
 // Audiobookshelf is not configured.
 func (s *Server) absPublicURL() string {
-	if !s.cfg.HasAudiobookshelf() {
+	url, token, _, _, publicURL := s.cfg.ABSConfig()
+	if url == "" || token == "" {
 		return ""
 	}
-	if s.cfg.ABSPublicURL != "" {
-		return s.cfg.ABSPublicURL
+	if publicURL != "" {
+		return publicURL
 	}
-	return s.cfg.ABSURL
+	return url
 }

@@ -113,7 +113,11 @@ func (p *Prowlarr) searchVariants(query string, categories []string) []prowlarrS
 }
 
 func (p *Prowlarr) doSearch(ctx context.Context, params prowlarrSearchParams) ([]models.SearchResult, error) {
-	url := fmt.Sprintf("%s/api/v1/search", p.cfg.ProwlarrURL)
+	prowlarrURL, prowlarrAPIKey := p.cfg.ProwlarrConfig()
+	if prowlarrURL == "" || prowlarrAPIKey == "" {
+		return nil, fmt.Errorf("prowlarr not configured")
+	}
+	url := fmt.Sprintf("%s/api/v1/search", prowlarrURL)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -128,7 +132,7 @@ func (p *Prowlarr) doSearch(ctx context.Context, params prowlarrSearchParams) ([
 		q.Add("categories", cat)
 	}
 	req.URL.RawQuery = q.Encode()
-	req.Header.Set("X-Api-Key", p.cfg.ProwlarrAPIKey)
+	req.Header.Set("X-Api-Key", prowlarrAPIKey)
 
 	resp, err := p.client.Do(req)
 	if err != nil {

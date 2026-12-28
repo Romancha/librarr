@@ -3,11 +3,14 @@
 package netutil
 
 import (
+	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
+	"time"
 )
 
 func parseHTTPURL(rawURL string) (*url.URL, error) {
@@ -28,7 +31,7 @@ func parseHTTPURL(rawURL string) (*url.URL, error) {
 }
 
 func isMetadataHost(host string) bool {
-	lower := strings.ToLower(host)
+	lower := strings.TrimRight(strings.ToLower(host), ".")
 	for _, blocked := range []string{
 		"metadata.google.internal",
 		"metadata.goog",
@@ -55,6 +58,87 @@ func ValidateIntegrationURL(rawURL string) error {
 		return fmt.Errorf("URL targets a restricted address")
 	}
 	return nil
+}
+
+// NewIntegrationTransport returns a cloned http.Transport whose DialContext
+// resolves the destination host and rejects connections to cloud-metadata IPs
+// (closing DNS-rebinding, alternate IPv4 notation, and IPv6 IMDS bypasses) while
+// still allowing homelab LAN and loopback addresses.
+func NewIntegrationTransport() *http.Transport {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	var transport *http.Transport
+	if ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if isMetadataHost(host) {
+			return nil, fmt.Errorf("URL targets a restricted host")
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isCloudMetadataIP(ip) {
+				return nil, fmt.Errorf("URL targets a restricted address")
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, ipAddr := range ips {
+			if isCloudMetadataIP(ipAddr.IP) {
+				return nil, fmt.Errorf("URL targets a restricted address")
+			}
+		}
+		var lastErr error
+		for _, ipAddr := range ips {
+			target := net.JoinHostPort(ipAddr.IP.String(), port)
+			conn, err := dialer.DialContext(ctx, network, target)
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("could not resolve host %s", host)
+	}
+	return transport
+}
+
+// NewIntegrationHTTPClient returns an http.Client suitable for homelab
+// integration calls: it validates redirects against ValidateIntegrationURL,
+// strips custom auth headers on cross-origin redirects, and blocks cloud
+// metadata IPs at dial time.
+func NewIntegrationHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: NewIntegrationTransport(),
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if err := ValidateIntegrationURL(req.URL.String()); err != nil {
+				return err
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				req.Header.Del("X-Api-Key")
+				req.Header.Del("x-api-key")
+				req.Header.Del("Authorization")
+			}
+			return nil
+		},
+	}
 }
 
 // allowPrivateOutbound reports whether the operator has explicitly opted out
@@ -211,9 +295,22 @@ func SanitizeSensitiveText(text string) string {
 	return strings.Join(parts, " ")
 }
 
+var awsIMDSv2IPv6 = net.ParseIP("fd00:ec2::254")
+
 func isCloudMetadataIP(ip net.IP) bool {
-	ip4 := ip.To4()
-	return ip4 != nil && ip4[0] == 169 && ip4[1] == 254
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 169 && ip4[1] == 254 {
+			return true
+		}
+		if ip4[0] == 100 && ip4[1] == 100 && ip4[2] == 100 && ip4[3] == 200 {
+			return true
+		}
+		return false
+	}
+	return awsIMDSv2IPv6 != nil && ip.Equal(awsIMDSv2IPv6)
 }
 
 func isRestrictedIP(ip net.IP) bool {

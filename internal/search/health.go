@@ -87,6 +87,19 @@ func (h *HealthTracker) RecordSuccess(name, kind string) {
 	}
 }
 
+// ResetSource clears failure streaks and any open circuit breaker for a source,
+// used when the operator saves updated integration settings.
+func (h *HealthTracker) ResetSource(name string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if s, ok := h.data[name]; ok {
+		s.SearchFailStreak = 0
+		s.DownloadFailStrk = 0
+		s.CircuitOpenUntil = 0
+		h.recompute(s)
+	}
+}
+
 // RecordFailure records a failed operation.
 func (h *HealthTracker) RecordFailure(name, errMsg, kind string) {
 	h.mu.Lock()

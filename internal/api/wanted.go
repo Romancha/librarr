@@ -16,6 +16,10 @@ import (
 // decorateWanted fills the derived fields the UI shows: state, profile name,
 // and whether the current file meets the profile cutoff.
 func (s *Server) decorateWanted(items []models.WishlistItem) []models.WishlistItem {
+	s.cfg.RLock()
+	autoUpgrade := s.cfg.AutoUpgradeEnabled
+	s.cfg.RUnlock()
+
 	cache := map[string]struct {
 		name string
 		p    quality.Profile
@@ -32,7 +36,7 @@ func (s *Server) decorateWanted(items []models.WishlistItem) []models.WishlistIt
 		}
 		it.ProfileName = entry.name
 		it.CutoffMet = it.LibraryItemID != 0 && entry.p.CutoffMet(it.CurrentFormat)
-		it.State = quality.State(entry.p, it.Monitored, it.ActiveJobID != "", it.LibraryItemID != 0, it.CurrentFormat, s.cfg.AutoUpgradeEnabled)
+		it.State = quality.State(entry.p, it.Monitored, it.ActiveJobID != "", it.LibraryItemID != 0, it.CurrentFormat, autoUpgrade)
 	}
 	return items
 }
@@ -53,10 +57,13 @@ func (s *Server) handleGetWishlist(w http.ResponseWriter, _ *http.Request) {
 	for _, it := range items {
 		counts[it.State]++
 	}
+	s.cfg.RLock()
+	upgradesEnabled := s.cfg.AutoUpgradeEnabled
+	s.cfg.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"items":            items,
 		"counts":           counts,
-		"upgrades_enabled": s.cfg.AutoUpgradeEnabled,
+		"upgrades_enabled": upgradesEnabled,
 	})
 }
 

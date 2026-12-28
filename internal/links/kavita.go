@@ -73,21 +73,22 @@ func kavitaMediaTypes(lib kavitaLibrary, ebookID, mangaID string) []string {
 }
 
 func (s *Syncer) kavitaEntries(ctx context.Context) ([]entry, error) {
-	authorize, err := KavitaAuthorizer(ctx, s.client, s.cfg.KavitaURL, s.cfg.KavitaAPIKey, s.cfg.KavitaUser, s.cfg.KavitaPass)
+	kavitaURL, kavitaUser, kavitaPass, kavitaAPIKey, ebookLibID, mangaLibID, _ := s.cfg.KavitaConfig()
+	authorize, err := KavitaAuthorizer(ctx, s.client, kavitaURL, kavitaAPIKey, kavitaUser, kavitaPass)
 	if err != nil {
 		return nil, fmt.Errorf("authenticate: %w", err)
 	}
 	var libraries []kavitaLibrary
-	if err := s.kavitaJSON(ctx, authorize, http.MethodGet, "/api/Library/libraries", nil, &libraries, nil); err != nil {
+	if err := s.kavitaJSON(ctx, kavitaURL, authorize, http.MethodGet, "/api/Library/libraries", nil, &libraries, nil); err != nil {
 		return nil, err
 	}
 	var entries []entry
 	for _, lib := range libraries {
-		mediaTypes := kavitaMediaTypes(lib, s.cfg.KavitaEbookLibraryID, s.cfg.KavitaMangaLibraryID)
+		mediaTypes := kavitaMediaTypes(lib, ebookLibID, mangaLibID)
 		if len(mediaTypes) == 0 {
 			continue
 		}
-		series, err := s.kavitaLibrarySeries(ctx, authorize, lib.ID)
+		series, err := s.kavitaLibrarySeries(ctx, kavitaURL, authorize, lib.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -115,7 +116,7 @@ func (s *Syncer) kavitaEntries(ctx context.Context) ([]entry, error) {
 }
 
 // kavitaLibrarySeries lists every series in one library. Kavita pages from 1.
-func (s *Syncer) kavitaLibrarySeries(ctx context.Context, authorize func(*http.Request), libraryID int) ([]kavitaSeries, error) {
+func (s *Syncer) kavitaLibrarySeries(ctx context.Context, baseURL string, authorize func(*http.Request), libraryID int) ([]kavitaSeries, error) {
 	filter, _ := json.Marshal(map[string]interface{}{
 		"statements": []map[string]interface{}{
 			{"comparison": 0, "field": kavitaFilterLibraries, "value": strconv.Itoa(libraryID)},
@@ -131,7 +132,7 @@ func (s *Syncer) kavitaLibrarySeries(ctx context.Context, authorize func(*http.R
 			TotalPages int `json:"totalPages"`
 		}
 		apiPath := fmt.Sprintf("/api/Series/all-v2?pageNumber=%d&pageSize=%d", page, kavitaPageSize)
-		if err := s.kavitaJSON(ctx, authorize, http.MethodPost, apiPath, filter, &series, &pagination); err != nil {
+		if err := s.kavitaJSON(ctx, baseURL, authorize, http.MethodPost, apiPath, filter, &series, &pagination); err != nil {
 			return nil, err
 		}
 		all = append(all, series...)
@@ -143,8 +144,8 @@ func (s *Syncer) kavitaLibrarySeries(ctx context.Context, authorize func(*http.R
 
 // kavitaJSON makes a Kavita API call and decodes its body into out and, when
 // pagination is non-nil, its Pagination header into pagination.
-func (s *Syncer) kavitaJSON(ctx context.Context, authorize func(*http.Request), method, apiPath string, body []byte, out, pagination interface{}) error {
-	req, err := http.NewRequestWithContext(ctx, method, s.cfg.KavitaURL+apiPath, bytes.NewReader(body))
+func (s *Syncer) kavitaJSON(ctx context.Context, baseURL string, authorize func(*http.Request), method, apiPath string, body []byte, out, pagination interface{}) error {
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+apiPath, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

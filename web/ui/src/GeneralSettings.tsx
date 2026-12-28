@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { formatDate, useTranslation, type TranslationKey } from "./i18n";
 type Value = string | number | boolean | null;
@@ -6,6 +6,11 @@ type Settings = Record<string, Value>;
 interface Result {
   success: boolean;
   error?: string;
+  version?: string;
+}
+interface Feedback {
+  state: "testing" | "ok" | "error";
+  text: string;
 }
 interface Source {
   name?: string;
@@ -48,7 +53,6 @@ const integrations = [
       ["transmission_url", "field_url"],
       ["transmission_user", "label_username"],
       ["transmission_pass", "label_password"],
-      ["torrent_client", "field_torrent_client"],
     ],
   ],
   [
@@ -108,6 +112,11 @@ const integrations = [
     ],
   ],
 ] as const;
+const torrentClientLabels: Record<string, string> = {
+  qbittorrent: "qBittorrent",
+  transmission: "Transmission",
+  rtorrent: "rTorrent",
+};
 const toggles = [
   ["scheduler_enabled", "s_sched_enabled"],
   ["scheduler_auto_download", "s_sched_auto_download"],
@@ -131,6 +140,7 @@ const input =
   "block w-full min-w-0 bg-slate-800 border border-slate-700 rounded-lg px-3 py-2";
 const button =
   "px-3 py-2 rounded-lg bg-indigo-600 text-white disabled:opacity-50";
+const isSensitive = (key: string) => /pass|token|secret|api_key/.test(key);
 export function GeneralSettings() {
   const { t, locale } = useTranslation();
   const [data, setData] = useState<Settings>({});
@@ -143,9 +153,38 @@ export function GeneralSettings() {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [tests, setTests] = useState<Record<string, string>>({});
+  const [tests, setTests] = useState<Record<string, Feedback>>({});
+  const [cardStatus, setCardStatus] = useState<Record<string, Feedback>>({});
+  const savingRef = useRef(false);
+  const dirtyKeysRef = useRef<Set<string>>(new Set());
+  const cardEditSeqRef = useRef<Record<string, number>>({});
+  const testSeqRef = useRef<Record<string, number>>({});
+  const testAbortRef = useRef<Record<string, AbortController>>({});
+  function cancelTest(name: string) {
+    testSeqRef.current[name] = (testSeqRef.current[name] || 0) + 1;
+    testAbortRef.current[name]?.abort();
+    delete testAbortRef.current[name];
+  }
   async function load() {
-    setData(await api<Settings>("/api/settings"));
+    const fresh = await api<Settings>("/api/settings");
+    setData((old) => {
+      if (dirtyKeysRef.current.size === 0) return fresh;
+      const merged: Settings = { ...fresh };
+      for (const key of dirtyKeysRef.current) {
+        if (key in old) merged[key] = old[key]!;
+      }
+      return merged;
+    });
+  }
+  async function refreshRuntimeViews() {
+    await Promise.all([
+      api<Source[] | { sources: Source[] }>("/api/sources")
+        .then((d) => setSources(Array.isArray(d) ? d : d.sources || []))
+        .catch(() => {}),
+      api<Record<string, unknown>>("/api/config")
+        .then(setConfig)
+        .catch(() => {}),
+    ]);
   }
   useEffect(() => {
     void load().catch((e) => setError(String(e)));
@@ -160,14 +199,52 @@ export function GeneralSettings() {
     )
       .then((d) => setScheduler(d.status || {}))
       .catch((e) => setError(String(e)));
+    return () => {
+      for (const controller of Object.values(testAbortRef.current)) {
+        controller.abort();
+      }
+      testAbortRef.current = {};
+    };
   }, []);
-  function edit(key: string, value: Value) {
+  function edit(key: string, value: Value, card?: string) {
+    dirtyKeysRef.current.add(key);
     setData((old) => ({ ...old, [key]: value }));
+    if (card) {
+      cardEditSeqRef.current[card] = (cardEditSeqRef.current[card] || 0) + 1;
+      cancelTest(card);
+      setCardStatus((old) => {
+        if (!old[card]) return old;
+        const next = { ...old };
+        delete next[card];
+        return next;
+      });
+      setTests((old) => {
+        if (!old[card]) return old;
+        const next = { ...old };
+        delete next[card];
+        return next;
+      });
+    }
   }
-  async function save(name: string, payload: Settings, reload = false) {
-    setBusy(name);
+  async function save(
+    name: string,
+    payload: Settings,
+    reload = false,
+    card?: string,
+  ) {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    const editSeq = card ? cardEditSeqRef.current[card] || 0 : 0;
+    setBusy(card ? `integration:${card}` : name);
     setError("");
     setNotice("");
+    if (card) {
+      setCardStatus((old) => {
+        const next = { ...old };
+        delete next[card];
+        return next;
+      });
+    }
     try {
       const result = await api<Result>("/api/settings", {
         method: "POST",
@@ -175,50 +252,123 @@ export function GeneralSettings() {
       });
       if (!result.success)
         throw new Error(result.error || t("failed_save"));
+      const editedDuringSave =
+        !!card && (cardEditSeqRef.current[card] || 0) !== editSeq;
+      if (!editedDuringSave) {
+        for (const key of Object.keys(payload)) {
+          dirtyKeysRef.current.delete(key);
+        }
+      }
       if (reload) {
-        const fresh = await api<Settings>("/api/settings");
-        setData((old) => ({
+        let fresh: Settings | null = null;
+        try {
+          fresh = await api<Settings>("/api/settings");
+        } catch {
+          fresh = null;
+        }
+        setData((old) => {
+          const next: Settings = { ...old };
+          if (fresh && "effective_import_mode" in fresh) {
+            next.effective_import_mode = fresh.effective_import_mode ?? null;
+          }
+          if (!editedDuringSave) {
+            for (const key of Object.keys(payload)) {
+              if (fresh) {
+                next[key] = fresh[key] ?? payload[key] ?? "";
+              } else {
+                const submitted = payload[key];
+                next[key] =
+                  isSensitive(key) &&
+                  typeof submitted === "string" &&
+                  submitted !== ""
+                    ? "--------"
+                    : (submitted ?? "");
+              }
+            }
+          }
+          return next;
+        });
+        await refreshRuntimeViews();
+      }
+      const savedText = t("settings_saved");
+      setNotice(savedText);
+      if (card && !editedDuringSave) {
+        setCardStatus((old) => ({
           ...old,
-          ...Object.fromEntries(
-            Object.keys(payload).map((key) => [
-              key,
-              fresh[key] ?? payload[key],
-            ]),
-          ),
-          effective_import_mode: fresh.effective_import_mode ?? null,
+          [card]: { state: "ok", text: savedText },
         }));
       }
-      setNotice(
-        t(
-          name === "integration" ? "settings_saved_restart" : "settings_saved",
-        ),
-      );
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(msg);
+      if (card && (cardEditSeqRef.current[card] || 0) === editSeq) {
+        setCardStatus((old) => ({
+          ...old,
+          [card]: { state: "error", text: msg },
+        }));
+      }
     } finally {
+      savingRef.current = false;
       setBusy("");
     }
   }
-  async function test(name: string) {
-    setTests((old) => ({ ...old, [name]: t("testing") }));
+  async function test(
+    name: string,
+    fields: readonly (readonly [string, TranslationKey])[],
+  ) {
+    cancelTest(name);
+    const seq = testSeqRef.current[name]!;
+    const controller = new AbortController();
+    testAbortRef.current[name] = controller;
+    setTests((old) => ({
+      ...old,
+      [name]: { state: "testing", text: t("testing") },
+    }));
     try {
-      const result = await api<Result>(`/api/test/${name}`, { method: "POST" });
+      const payload = Object.fromEntries(
+        fields
+          .filter(([key]) => data[key] !== undefined)
+          .map(([key]) => [key, String(data[key] ?? "")]),
+      );
+      const result = await api<Result>(`/api/test/${name}`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (testSeqRef.current[name] !== seq) return;
+      const okText = result.version
+        ? `${t("connected")} (${result.version})`
+        : t("connected");
       setTests((old) => ({
         ...old,
         [name]: result.success
-          ? t("connected")
-          : result.error || t("conn_error"),
+          ? { state: "ok", text: okText }
+          : { state: "error", text: result.error || t("conn_error") },
       }));
     } catch (e) {
+      if (testSeqRef.current[name] !== seq) return;
       setTests((old) => ({
         ...old,
-        [name]: e instanceof Error ? e.message : String(e),
+        [name]: {
+          state: "error",
+          text: e instanceof Error ? e.message : String(e),
+        },
       }));
+    } finally {
+      if (testAbortRef.current[name] === controller) {
+        delete testAbortRef.current[name];
+      }
     }
   }
   const effective = importModes.find(
     (mode) => mode === data.effective_import_mode,
   );
+  const selectedTorrentClient = String(data.torrent_client ?? "");
+  const resolvedTorrentClient =
+    typeof config.torrent_client === "string" ? config.torrent_client : "";
+  const activeTorrentClient = torrentClientLabels[resolvedTorrentClient] || "";
+  const selectedTorrentLabel =
+    torrentClientLabels[selectedTorrentClient] || selectedTorrentClient;
   return (
     <div className="space-y-4">
       {error && (
@@ -356,80 +506,141 @@ export function GeneralSettings() {
       </section>
       <section className={box}>
         <h3 className="text-lg font-semibold">{t("s_integrations")}</h3>
-        <div className="grid gap-4 md:grid-cols-2">
-          {integrations.map(([name, label, fields]) => (
-            <form
-              key={name}
-              className="border border-slate-700 rounded-lg p-4 space-y-3 min-w-0"
-              onSubmit={(e) => {
-                e.preventDefault();
+        <div className="space-y-1 max-w-sm">
+          <label className="block text-sm">
+            {t("field_torrent_client")}
+            <select
+              id="setting-torrent_client"
+              className={input}
+              value={selectedTorrentClient}
+              disabled={!!busy}
+              onChange={(e) =>
                 void save(
-                  "integration",
-                  Object.fromEntries(
-                    fields
-                      .filter(([key]) => data[key] !== "--------")
-                      .map(([key]) => [key, data[key] ?? ""]),
-                  ),
-                );
-              }}
+                  "torrent_client",
+                  { torrent_client: e.target.value },
+                  true,
+                )
+              }
             >
-              <h4 className="font-semibold">{label}</h4>
-              {fields.map(([key, fieldLabel]) => (
-                <label key={key} className="block text-sm">
-                  {t(fieldLabel)}
-                  {key === "torrent_client" ? (
-                    <select
-                      id={`setting-${key}`}
-                      className={input}
-                      value={String(data[key] ?? "qbittorrent")}
-                      onChange={(e) => edit(key, e.target.value)}
-                    >
-                      <option value="qbittorrent">qBittorrent</option>
-                      <option value="transmission">Transmission</option>
-                      <option value="rtorrent">rTorrent</option>
-                    </select>
-                  ) : (
+              <option value="">{t("torrent_client_auto")}</option>
+              <option value="qbittorrent">qBittorrent</option>
+              <option value="transmission">Transmission</option>
+              <option value="rtorrent">rTorrent</option>
+            </select>
+          </label>
+          {!selectedTorrentClient && activeTorrentClient && (
+            <p className="text-xs text-indigo-300">
+              {`${t("torrent_client_auto")} → ${activeTorrentClient}`}
+            </p>
+          )}
+          {selectedTorrentClient &&
+            resolvedTorrentClient !== selectedTorrentClient && (
+              <p role="status" className="text-xs text-amber-400">
+                {activeTorrentClient
+                  ? t("torrent_client_fallback", {
+                      selected: selectedTorrentLabel,
+                      active: activeTorrentClient,
+                    })
+                  : t("torrent_client_unconfigured", {
+                      selected: selectedTorrentLabel,
+                    })}
+              </p>
+            )}
+        </div>
+        <div className="grid gap-4 md:grid-cols-2">
+          {integrations.map(([name, label, fields]) => {
+            const testInfo = tests[name];
+            const saveInfo = cardStatus[name];
+            const isSavingCard = busy === `integration:${name}`;
+            const isTestingCard = testInfo?.state === "testing";
+            const canTest = !["annas", "komga", "calibre"].includes(name);
+            return (
+              <form
+                key={name}
+                className="border border-slate-700 rounded-lg p-4 space-y-3 min-w-0"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void save(
+                    "integration",
+                    Object.fromEntries(
+                      fields
+                        .filter(
+                          ([key]) =>
+                            !(isSensitive(key) && data[key] === "--------"),
+                        )
+                        .map(([key]) => [key, data[key] ?? ""]),
+                    ),
+                    true,
+                    name,
+                  );
+                }}
+              >
+                <h4 className="font-semibold">{label}</h4>
+                {fields.map(([key, fieldLabel]) => (
+                  <label key={key} className="block text-sm">
+                    {t(fieldLabel)}
                     <input
                       id={`setting-${key}`}
                       className={input}
-                      type={
-                        /pass|token|secret|api_key/.test(key)
-                          ? "password"
-                          : "text"
-                      }
+                      type={isSensitive(key) ? "password" : "text"}
                       autoComplete="off"
                       value={String(data[key] ?? "")}
-                      onChange={(e) => edit(key, e.target.value)}
+                      onChange={(e) => edit(key, e.target.value, name)}
                     />
-                  )}
-                </label>
-              ))}
-              <div className="flex gap-2">
-                <button
-                  disabled={!!busy}
-                  className={button}
-                  data-action="saveIntegration"
-                  data-arg={name}
-                >
-                  {t("save")}
-                </button>
-                {!["annas", "komga", "calibre"].includes(name) && (
+                  </label>
+                ))}
+                <div className="flex flex-wrap items-center gap-2">
                   <button
-                    type="button"
+                    disabled={!!busy}
                     className={button}
-                    data-action="testConnection"
+                    data-action="saveIntegration"
                     data-arg={name}
-                    onClick={() => void test(name)}
                   >
-                    {t("btn_test")}
+                    {isSavingCard ? t("saving") : t("save")}
                   </button>
+                  {canTest && (
+                    <button
+                      type="button"
+                      disabled={isTestingCard || isSavingCard}
+                      className={button}
+                      data-action="testConnection"
+                      data-arg={name}
+                      onClick={() => void test(name, fields)}
+                    >
+                      {t("btn_test")}
+                    </button>
+                  )}
+                  {saveInfo && (
+                    <span
+                      role={saveInfo.state === "error" ? "alert" : "status"}
+                      className={
+                        saveInfo.state === "ok"
+                          ? "text-sm text-emerald-400 break-words"
+                          : "text-sm text-red-400 break-words"
+                      }
+                    >
+                      {saveInfo.text}
+                    </span>
+                  )}
+                </div>
+                {canTest && (
+                  <p
+                    role={testInfo?.state === "error" ? "alert" : "status"}
+                    id={`test-${name}-status`}
+                    className={
+                      testInfo?.state === "ok"
+                        ? "text-sm text-emerald-400 break-words empty:hidden"
+                        : testInfo?.state === "error"
+                          ? "text-sm text-red-400 break-words empty:hidden"
+                          : "text-sm text-slate-400 break-words empty:hidden"
+                    }
+                  >
+                    {testInfo?.text}
+                  </p>
                 )}
-              </div>
-              <p role="status" id={`test-${name}-status`}>
-                {tests[name]}
-              </p>
-            </form>
-          ))}
+              </form>
+            );
+          })}
         </div>
       </section>
       <section className={box}>
