@@ -114,18 +114,37 @@ var (
 	btTopicLinkRe = regexp.MustCompile(`viewtopic\.php\?t=(\d+)`)
 	btSizeRe      = regexp.MustCompile(`(\d+[\.,]?\d*)\s*(Г[Бб]|М[Бб]|К[Бб]|G[Bb]|M[Bb]|K[Bb])`)
 	btSeedRe      = regexp.MustCompile(`(\d+)`)
-	btFormatRe    = regexp.MustCompile(`(?i)\b(epub|pdf|fb2|mobi|djvu|mp3|m4b|ogg|flac|aac)\b`)
+	btFormatRe    = regexp.MustCompile(`(?i)\b(epub|pdf|fb2|mobi|djvu|azw3|mp3|m4b|m4a|ogg|flac|aac|opus)\b`)
 	btAuthorRe    = regexp.MustCompile(`^(.+?)\s*-\s*`)
 )
 
-// forumIDForTab returns the BookTracker forum ID for the configured tab.
-func (b *BookTracker) forumIDForTab() string {
-	switch b.tab {
-	case "audiobook":
-		return "24" // Аудиокниги
-	default:
-		return "56" // Книги
+func isBookTrackerAudio(forumName, title, format string) bool {
+	forumLower := strings.ToLower(forumName)
+	if strings.Contains(forumLower, "аудио") || strings.Contains(forumLower, "audiobook") {
+		return true
 	}
+	switch strings.ToLower(format) {
+	case "mp3", "m4b", "m4a", "ogg", "flac", "aac", "opus":
+		return true
+	}
+	titleLower := strings.ToLower(title)
+	return strings.Contains(titleLower, "аудиокниг") ||
+		strings.Contains(titleLower, "аудиосериал") ||
+		strings.Contains(titleLower, "аудиоспектакл") ||
+		strings.Contains(titleLower, "audiobook")
+}
+
+func resolveBookTrackerURL(baseURL, href string) string {
+	href = strings.TrimSpace(href)
+	if href == "" {
+		return ""
+	}
+	if strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "https://") {
+		return href
+	}
+	href = strings.TrimPrefix(href, "./")
+	href = strings.TrimPrefix(href, "/")
+	return strings.TrimRight(baseURL, "/") + "/" + href
 }
 
 // login authenticates to BookTracker and caches the session for 30 minutes.
@@ -225,8 +244,10 @@ func (b *BookTracker) Search(ctx context.Context, query string) ([]models.Search
 func (b *BookTracker) doSearch(ctx context.Context, query string) ([]models.SearchResult, error) {
 	_, btURL, _, _ := b.cfg.BookTrackerConfig()
 	baseURL := strings.TrimRight(btURL, "/")
-	searchURL := fmt.Sprintf("%s/search.php?search_forum=%s&search_keywords=%s&show_results=topics",
-		baseURL, b.forumIDForTab(), url.QueryEscape(query))
+	// BookTracker runs TorrentPier: torrent search lives at tracker.php with
+	// query parameter "nm", sorted by seeders (o=10) descending (s=2).
+	searchURL := fmt.Sprintf("%s/tracker.php?nm=%s&o=10&s=2&tm=-1&sns=-1",
+		baseURL, url.QueryEscape(query))
 
 	req, err := http.NewRequestWithContext(ctx, "GET", searchURL, nil)
 	if err != nil {
@@ -252,6 +273,12 @@ func (b *BookTracker) doSearch(ctx context.Context, query string) ([]models.Sear
 		return nil, fmt.Errorf("BookTracker parse HTML: %w", err)
 	}
 
+	// TorrentPier returns HTTP 200 with a login form when the session expires.
+	if doc.Find(`input[name="login_username"]`).Length() > 0 &&
+		doc.Find("a.tLink, a.topictitle").Length() == 0 {
+		return nil, fmt.Errorf("BookTracker HTTP 401 (auth expired)")
+	}
+
 	return b.parseSearchResults(doc, baseURL), nil
 }
 
@@ -265,12 +292,20 @@ func (b *BookTracker) parseSearchResults(doc *goquery.Document, baseURL string) 
 	var results []models.SearchResult
 	seenTopics := make(map[string]bool)
 
-	doc.Find("tr:has(a.topictitle)").Each(func(i int, s *goquery.Selection) {
+	rows := doc.Find(`tr[id^="tor_"], tr:has(a.tLink)`)
+	if rows.Length() == 0 {
+		rows = doc.Find("tr:has(a.topictitle)")
+	}
+
+	rows.Each(func(i int, s *goquery.Selection) {
 		if len(results) >= 20 {
 			return
 		}
 
-		link := s.Find("a.topictitle").First()
+		link := s.Find("a.tLink").First()
+		if link.Length() == 0 {
+			link = s.Find("a.topictitle").First()
+		}
 		href, exists := link.Attr("href")
 		if !exists {
 			return
@@ -297,11 +332,10 @@ func (b *BookTracker) parseSearchResults(doc *goquery.Document, baseURL string) 
 			return
 		}
 
-		// Extract author from title (format: "Author - Title [details]").
-		author := ""
-		if m := btAuthorRe.FindStringSubmatch(title); len(m) > 1 {
-			author = strings.TrimSpace(m[1])
-		}
+		// Extract forum/category label to distinguish ebooks from audiobooks.
+		forumName := strings.TrimSpace(
+			s.Find(`a[href*="tracker.php?f="], a[href*="viewforum.php?f="], td.f-name-col a`).First().Text(),
+		)
 
 		// Extract format.
 		format := ""
@@ -309,11 +343,35 @@ func (b *BookTracker) parseSearchResults(doc *goquery.Document, baseURL string) 
 			format = strings.ToLower(m[1])
 		}
 
-		// Extract size from row text.
-		rowText := s.Text()
+		isAudio := isBookTrackerAudio(forumName, title, format)
+		if b.tab == "audiobook" && !isAudio {
+			return
+		}
+		if b.tab != "audiobook" && isAudio {
+			return
+		}
+
+		// Extract author from title (format: "Author - Title [details]").
+		author := ""
+		if m := btAuthorRe.FindStringSubmatch(title); len(m) > 1 {
+			author = strings.TrimSpace(m[1])
+		}
+
+		// Extract size: prefer TorrentPier's exact byte count inside <u>,
+		// falling back to human-readable text in the row.
+		var sizeBytes int64
 		var sizeHuman string
-		if m := btSizeRe.FindStringSubmatch(rowText); len(m) > 1 {
-			sizeHuman = m[1] + " " + m[2]
+		if uEl := s.Find("td.tor-size u, td:nth-child(6) > u").First(); uEl.Length() > 0 {
+			if n, err := strconv.ParseInt(strings.TrimSpace(uEl.Text()), 10, 64); err == nil && n > 0 {
+				sizeBytes = n
+				sizeHuman = HumanSize(n)
+			}
+		}
+		if sizeHuman == "" {
+			rowText := s.Text()
+			if m := btSizeRe.FindStringSubmatch(rowText); len(m) > 1 {
+				sizeHuman = m[1] + " " + m[2]
+			}
 		}
 
 		// Extract seeders only from cells explicitly tagged as seed columns.
@@ -321,7 +379,7 @@ func (b *BookTracker) parseSearchResults(doc *goquery.Document, baseURL string) 
 		// and file-count cells as seeder counts, so we leave seeders at 0
 		// when the known selectors don't match rather than guess.
 		seeders := 0
-		seedEl := s.Find("td.seedLeach, td.leechseed, .seedmed, .seed, .leech, b.seedmed, span.seedmed")
+		seedEl := s.Find("td.seedmed b, td.seedmed, td.seedLeach, td.leechseed, .seedmed, .seed, .leech, b.seedmed, span.seedmed")
 		if seedEl.Length() > 0 {
 			seedText := strings.TrimSpace(seedEl.First().Text())
 			if m := btSeedRe.FindStringSubmatch(seedText); len(m) > 1 {
@@ -329,8 +387,23 @@ func (b *BookTracker) parseSearchResults(doc *goquery.Document, baseURL string) 
 			}
 		}
 
-		viewURL := baseURL + "/viewtopic.php?t=" + topicID
-		downloadURL := baseURL + "/download.php?t=" + topicID
+		leechers := 0
+		leechEl := s.Find("td.leechmed b, td.leechmed")
+		if leechEl.Length() > 0 {
+			leechText := strings.TrimSpace(leechEl.First().Text())
+			if m := btSeedRe.FindStringSubmatch(leechText); len(m) > 1 {
+				leechers, _ = strconv.Atoi(m[1])
+			}
+		}
+
+		viewURL := resolveBookTrackerURL(baseURL, href)
+		downloadURL := ""
+		if dlHref, ok := s.Find(`a[href*="download.php?id="], a[href*="dl.php?"]`).First().Attr("href"); ok {
+			downloadURL = resolveBookTrackerURL(baseURL, dlHref)
+		}
+		if downloadURL == "" {
+			downloadURL = baseURL + "/download.php?t=" + topicID
+		}
 
 		results = append(results, models.SearchResult{
 			Source:      sourceName,
@@ -339,6 +412,8 @@ func (b *BookTracker) parseSearchResults(doc *goquery.Document, baseURL string) 
 			DownloadURL: downloadURL,
 			URL:         viewURL,
 			Seeders:     seeders,
+			Leechers:    leechers,
+			Size:        sizeBytes,
 			SizeHuman:   sizeHuman,
 			Format:      format,
 			Indexer:     "BookTracker",
