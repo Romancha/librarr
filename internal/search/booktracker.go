@@ -2,7 +2,9 @@ package search
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/cookiejar"
@@ -15,8 +17,11 @@ import (
 
 	"github.com/JeremiahM37/librarr/internal/config"
 	"github.com/JeremiahM37/librarr/internal/models"
+	"github.com/JeremiahM37/librarr/internal/netutil"
 	"github.com/PuerkitoBio/goquery"
 )
+
+var errBookTrackerAuthExpired = errors.New("BookTracker auth expired")
 
 // BookTracker searches the BookTracker.org Russian book/audiobook tracker.
 // It requires cookie-based authentication and HTML scraping.
@@ -41,11 +46,8 @@ func newBookTrackerHTTPClient() *http.Client {
 				return fmt.Errorf("stopped after 5 redirects")
 			}
 			prev := via[len(via)-1].URL
-			if !strings.EqualFold(req.URL.Hostname(), prev.Hostname()) {
-				return fmt.Errorf("cross-host redirect blocked")
-			}
-			if strings.EqualFold(prev.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
-				return fmt.Errorf("https downgrade redirect blocked")
+			if _, err := netutil.ValidateSameOriginHTTPURL(req.URL.String(), prev.String()); err != nil {
+				return fmt.Errorf("redirect blocked: %w", err)
 			}
 			return nil
 		},
@@ -111,27 +113,53 @@ func (b *BookTracker) SearchTab() string { return b.tab }
 func (b *BookTracker) DownloadType() string { return "torrent" }
 
 var (
-	btTopicLinkRe = regexp.MustCompile(`viewtopic\.php\?t=(\d+)`)
+	btTopicLinkRe = regexp.MustCompile(`viewtopic\.php\?(?:[^#]*&)?t=(\d+)`)
 	btSizeRe      = regexp.MustCompile(`(\d+[\.,]?\d*)\s*(Г[Бб]|М[Бб]|К[Бб]|G[Bb]|M[Bb]|K[Bb])`)
 	btSeedRe      = regexp.MustCompile(`(\d+)`)
 	btFormatRe    = regexp.MustCompile(`(?i)\b(epub|pdf|fb2|mobi|djvu|azw3|mp3|m4b|m4a|ogg|flac|aac|opus)\b`)
+	btBracketRe   = regexp.MustCompile(`[\[\(]([^\]\)]+)[\]\)]`)
+	btBitrateRe   = regexp.MustCompile(`(?i)\b\d+\s*(?:kbps|кбит/с)\b`)
 	btAuthorRe    = regexp.MustCompile(`^(.+?)\s*-\s*`)
 )
 
+func extractBookTrackerFormat(title string) string {
+	// Prefer explicit format tokens inside bracketed/parenthesized release metadata
+	// so titles like "Magnum Opus [FB2]" or "MP3 Guide [PDF]" pick the actual format.
+	for _, m := range btBracketRe.FindAllStringSubmatch(title, -1) {
+		if len(m) > 1 {
+			if fm := btFormatRe.FindStringSubmatch(m[1]); len(fm) > 1 {
+				return strings.ToLower(fm[1])
+			}
+		}
+	}
+	if m := btFormatRe.FindStringSubmatch(title); len(m) > 1 {
+		return strings.ToLower(m[1])
+	}
+	return ""
+}
+
 func isBookTrackerAudio(forumName, title, format string) bool {
 	forumLower := strings.ToLower(forumName)
-	if strings.Contains(forumLower, "аудио") || strings.Contains(forumLower, "audiobook") {
+	if strings.Contains(forumLower, "аудио") ||
+		strings.Contains(forumLower, "радиоспектакл") ||
+		strings.Contains(forumLower, "audiobook") {
 		return true
 	}
 	switch strings.ToLower(format) {
 	case "mp3", "m4b", "m4a", "ogg", "flac", "aac", "opus":
 		return true
+	case "epub", "pdf", "fb2", "mobi", "djvu", "azw3":
+		// Explicit ebook format outside an audio forum overrides title keywords
+		// such as "Как записать аудиокнигу [EPUB]".
+		return false
 	}
 	titleLower := strings.ToLower(title)
 	return strings.Contains(titleLower, "аудиокниг") ||
 		strings.Contains(titleLower, "аудиосериал") ||
 		strings.Contains(titleLower, "аудиоспектакл") ||
-		strings.Contains(titleLower, "audiobook")
+		strings.Contains(titleLower, "радиоспектакл") ||
+		strings.Contains(titleLower, "audiobook") ||
+		btBitrateRe.MatchString(title)
 }
 
 func resolveBookTrackerURL(baseURL, href string) string {
@@ -139,12 +167,29 @@ func resolveBookTrackerURL(baseURL, href string) string {
 	if href == "" {
 		return ""
 	}
-	if strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "https://") {
-		return href
+	base, err := url.Parse(strings.TrimRight(baseURL, "/") + "/")
+	if err != nil {
+		return ""
 	}
-	href = strings.TrimPrefix(href, "./")
-	href = strings.TrimPrefix(href, "/")
-	return strings.TrimRight(baseURL, "/") + "/" + href
+	rel, err := url.Parse(href)
+	if err != nil {
+		return ""
+	}
+	resolved := base.ResolveReference(rel)
+	// Upgrade same-host default-port http links to https when the configured
+	// BookTracker URL uses https so authenticated downloads stay same-origin.
+	if strings.EqualFold(base.Scheme, "https") &&
+		strings.EqualFold(resolved.Scheme, "http") &&
+		strings.EqualFold(resolved.Hostname(), base.Hostname()) &&
+		(resolved.Port() == "" || resolved.Port() == "80") &&
+		(base.Port() == "" || base.Port() == "443") {
+		resolved.Scheme = "https"
+		resolved.Host = base.Host
+	}
+	if _, err := netutil.ValidateSameOriginHTTPURL(resolved.String(), baseURL); err != nil {
+		return ""
+	}
+	return resolved.String()
 }
 
 // login authenticates to BookTracker and caches the session for 30 minutes.
@@ -183,7 +228,8 @@ func (b *BookTracker) login(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("BookTracker login request: %w", err)
 	}
-	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	resp.Body.Close()
 
 	if resp.StatusCode != 200 && resp.StatusCode != 302 {
 		return fmt.Errorf("BookTracker login HTTP %d", resp.StatusCode)
@@ -193,8 +239,10 @@ func (b *BookTracker) login(ctx context.Context) error {
 	// *_sid cookies for anonymous visitors too, so we require one of the
 	// persistent-login cookies that only appear after a real login.
 	// Known names: phpbb2mysql_data, phpbb3_data, bb_data, bb_t (autologin token).
-	parsedURL, _ := url.Parse(btURL)
-	hasSession := HasBookTrackerSessionCookie(client.Jar.Cookies(parsedURL))
+	hasSession := false
+	if parsedURL, parseErr := url.Parse(btURL); parseErr == nil && parsedURL != nil {
+		hasSession = HasBookTrackerSessionCookie(client.Jar.Cookies(parsedURL))
+	}
 	if !hasSession && resp.Request != nil && resp.Request.URL != nil {
 		hasSession = HasBookTrackerSessionCookie(client.Jar.Cookies(resp.Request.URL))
 	}
@@ -229,7 +277,7 @@ func (b *BookTracker) Search(ctx context.Context, query string) ([]models.Search
 	results, err := b.doSearch(ctx, query)
 	if err != nil {
 		// On auth failure, try re-auth once.
-		if strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "403") {
+		if errors.Is(err, errBookTrackerAuthExpired) {
 			slog.Warn("BookTracker search got auth error, re-authenticating", "error", err)
 			if reErr := b.reauth(ctx); reErr != nil {
 				return nil, fmt.Errorf("BookTracker re-auth: %w", reErr)
@@ -262,10 +310,14 @@ func (b *BookTracker) doSearch(ctx context.Context, query string) ([]models.Sear
 	defer resp.Body.Close()
 
 	if resp.StatusCode == 401 || resp.StatusCode == 403 {
-		return nil, fmt.Errorf("BookTracker HTTP %d (auth expired)", resp.StatusCode)
+		return nil, fmt.Errorf("BookTracker HTTP %d: %w", resp.StatusCode, errBookTrackerAuthExpired)
 	}
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("BookTracker HTTP %d", resp.StatusCode)
+	}
+	if resp.Request != nil && resp.Request.URL != nil &&
+		strings.HasSuffix(strings.ToLower(resp.Request.URL.Path), "/login.php") {
+		return nil, fmt.Errorf("BookTracker redirected to login: %w", errBookTrackerAuthExpired)
 	}
 
 	doc, err := goquery.NewDocumentFromReader(resp.Body)
@@ -274,9 +326,13 @@ func (b *BookTracker) doSearch(ctx context.Context, query string) ([]models.Sear
 	}
 
 	// TorrentPier returns HTTP 200 with a login form when the session expires.
+	// Require absence of logout links and the tracker results table so a
+	// legitimate 0-result search on skins with a hidden login modal does not
+	// false-positive as expired auth.
 	if doc.Find(`input[name="login_username"]`).Length() > 0 &&
-		doc.Find("a.tLink, a.topictitle").Length() == 0 {
-		return nil, fmt.Errorf("BookTracker HTTP 401 (auth expired)")
+		doc.Find(`a[href*="logout"]`).Length() == 0 &&
+		doc.Find(`#tor-tbl, tr[id^="tor_"], a.tLink, a.topictitle`).Length() == 0 {
+		return nil, fmt.Errorf("BookTracker login form returned: %w", errBookTrackerAuthExpired)
 	}
 
 	return b.parseSearchResults(doc, baseURL), nil
@@ -292,9 +348,14 @@ func (b *BookTracker) parseSearchResults(doc *goquery.Document, baseURL string) 
 	var results []models.SearchResult
 	seenTopics := make(map[string]bool)
 
-	rows := doc.Find(`tr[id^="tor_"], tr:has(a.tLink)`)
+	// Prefer explicit TorrentPier torrent rows first; fall back to leaf <tr>
+	// elements only so outer layout tables cannot match and consume the first row.
+	rows := doc.Find(`tr[id^="tor_"]`)
 	if rows.Length() == 0 {
-		rows = doc.Find("tr:has(a.topictitle)")
+		rows = doc.Find(`tr:has(a.tLink):not(:has(tr))`)
+	}
+	if rows.Length() == 0 {
+		rows = doc.Find(`tr:has(a.topictitle):not(:has(tr))`)
 	}
 
 	rows.Each(func(i int, s *goquery.Selection) {
@@ -337,11 +398,8 @@ func (b *BookTracker) parseSearchResults(doc *goquery.Document, baseURL string) 
 			s.Find(`a[href*="tracker.php?f="], a[href*="viewforum.php?f="], td.f-name-col a`).First().Text(),
 		)
 
-		// Extract format.
-		format := ""
-		if m := btFormatRe.FindStringSubmatch(title); len(m) > 1 {
-			format = strings.ToLower(m[1])
-		}
+		// Extract format, preferring bracketed/parenthesized metadata over prose.
+		format := extractBookTrackerFormat(title)
 
 		isAudio := isBookTrackerAudio(forumName, title, format)
 		if b.tab == "audiobook" && !isAudio {
@@ -357,11 +415,15 @@ func (b *BookTracker) parseSearchResults(doc *goquery.Document, baseURL string) 
 			author = strings.TrimSpace(m[1])
 		}
 
-		// Extract size: prefer TorrentPier's exact byte count inside <u>,
-		// falling back to human-readable text in the row.
+		// Extract size: prefer TorrentPier's exact byte count inside td.tor-size > u,
+		// falling back to column 6 only when td.tor-size is absent, then row text.
 		var sizeBytes int64
 		var sizeHuman string
-		if uEl := s.Find("td.tor-size u, td:nth-child(6) > u").First(); uEl.Length() > 0 {
+		uEl := s.Find("td.tor-size u").First()
+		if uEl.Length() == 0 && s.Find("td.tor-size").Length() == 0 {
+			uEl = s.Find("td:nth-child(6) > u").First()
+		}
+		if uEl.Length() > 0 {
 			if n, err := strconv.ParseInt(strings.TrimSpace(uEl.Text()), 10, 64); err == nil && n > 0 {
 				sizeBytes = n
 				sizeHuman = HumanSize(n)
@@ -371,15 +433,17 @@ func (b *BookTracker) parseSearchResults(doc *goquery.Document, baseURL string) 
 			rowText := s.Text()
 			if m := btSizeRe.FindStringSubmatch(rowText); len(m) > 1 {
 				sizeHuman = m[1] + " " + m[2]
+				sizeBytes = int64(parseSizeBytes(sizeHuman))
 			}
 		}
 
-		// Extract seeders only from cells explicitly tagged as seed columns.
-		// A looser fallback (scan every <td> for a number) mis-reads year
-		// and file-count cells as seeder counts, so we leave seeders at 0
-		// when the known selectors don't match rather than guess.
+		// Extract seeders only from explicit seeder cells (never .leech, so
+		// 0-seeder torrents cannot inherit leecher counts and bypass filtering).
 		seeders := 0
-		seedEl := s.Find("td.seedmed b, td.seedmed, td.seedLeach, td.leechseed, .seedmed, .seed, .leech, b.seedmed, span.seedmed")
+		seedEl := s.Find("td.seedmed b, td.seedmed, .seedmed, .seed, b.seedmed, span.seedmed")
+		if seedEl.Length() == 0 {
+			seedEl = s.Find("td.seedLeach, td.leechseed")
+		}
 		if seedEl.Length() > 0 {
 			seedText := strings.TrimSpace(seedEl.First().Text())
 			if m := btSeedRe.FindStringSubmatch(seedText); len(m) > 1 {
@@ -397,8 +461,11 @@ func (b *BookTracker) parseSearchResults(doc *goquery.Document, baseURL string) 
 		}
 
 		viewURL := resolveBookTrackerURL(baseURL, href)
+		if viewURL == "" {
+			viewURL = baseURL + "/viewtopic.php?t=" + topicID
+		}
 		downloadURL := ""
-		if dlHref, ok := s.Find(`a[href*="download.php?id="], a[href*="dl.php?"]`).First().Attr("href"); ok {
+		if dlHref, ok := s.Find(`a.tr-dl, a.dl-stub, a[href*="download.php?"], a[href*="dl.php?"]`).First().Attr("href"); ok {
 			downloadURL = resolveBookTrackerURL(baseURL, dlHref)
 		}
 		if downloadURL == "" {

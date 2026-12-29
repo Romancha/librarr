@@ -1337,3 +1337,59 @@ func TestFetchBookTrackerTorrent_AuthenticatesAndValidates(t *testing.T) {
 		t.Fatalf("unexpected fetched torrent: hash=%q bytes=%d", fetched.infoHash, len(fetched.body))
 	}
 }
+
+func TestFetchBookTrackerTorrent_SubpathAndRejectsCrossOriginRedirect(t *testing.T) {
+	validTorrent := []byte("d8:announce15:http://test/ann4:infod4:name8:test.fb212:piece lengthi16384e6:pieces20:01234567890123456789ee")
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(validTorrent)
+	}))
+	defer evilSrv.Close()
+
+	var loginPath string
+	btSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/forum/login.php":
+			loginPath = r.URL.Path
+			http.SetCookie(w, &http.Cookie{Name: "bb_data", Value: "session_ok", Path: "/"})
+			w.WriteHeader(http.StatusOK)
+		case "/forum/download.php":
+			if r.URL.Query().Get("id") == "evil" {
+				http.Redirect(w, r, evilSrv.URL+"/steal.torrent", http.StatusFound)
+				return
+			}
+			c, err := r.Cookie("bb_data")
+			if err != nil || c.Value != "session_ok" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_, _ = w.Write(validTorrent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer btSrv.Close()
+
+	cfg := &config.Config{
+		BookTrackerEnabled: true,
+		BookTrackerURL:     btSrv.URL + "/forum",
+		BookTrackerUser:    "reader",
+		BookTrackerPass:    "secret",
+		UserAgent:          "test-agent",
+	}
+	q := NewQBittorrentClient(cfg)
+
+	fetched, err := q.fetchTorrent(btSrv.URL + "/forum/download.php?id=55555")
+	if err != nil {
+		t.Fatalf("fetchTorrent(BookTracker subpath): %v", err)
+	}
+	if loginPath != "/forum/login.php" {
+		t.Errorf("loginPath = %q, want /forum/login.php", loginPath)
+	}
+	if fetched.infoHash == "" {
+		t.Fatal("expected non-empty infoHash")
+	}
+
+	if _, err := q.fetchTorrent(btSrv.URL + "/forum/download.php?id=evil"); err == nil {
+		t.Fatal("expected cross-origin redirect from BookTracker to be rejected")
+	}
+}

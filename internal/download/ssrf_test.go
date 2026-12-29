@@ -84,19 +84,23 @@ func TestStartTorrentDownloadRejectsInternalURLs(t *testing.T) {
 // Prowlarr origin (usually a LAN address the outbound guard would reject).
 func TestStartTorrentDownloadAllowsLegitimateTargets(t *testing.T) {
 	rec := &recordingTorrentClient{}
-	m := &Manager{cfg: &config.Config{ProwlarrURL: "http://192.168.1.225:9696"}, torrent: rec}
+	m := &Manager{cfg: &config.Config{
+		ProwlarrURL:    "http://192.168.1.225:9696",
+		BookTrackerURL: "http://192.168.1.226:8080",
+	}, torrent: rec}
 
 	for _, u := range []string{
 		"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
 		"https://example.org/torrents/book.torrent",
 		"http://192.168.1.225:9696/1/download?apikey=x&link=y",
+		"http://192.168.1.226:8080/download.php?id=55555",
 	} {
 		if err := m.StartTorrentDownload(u, "t", "", "", ""); err != nil {
 			t.Errorf("expected %s to be allowed, got %v", u, err)
 		}
 	}
-	if len(rec.added) != 3 {
-		t.Errorf("expected 3 URLs to reach the client, got %d: %v", len(rec.added), rec.added)
+	if len(rec.added) != 4 {
+		t.Errorf("expected 4 URLs to reach the client, got %d: %v", len(rec.added), rec.added)
 	}
 }
 

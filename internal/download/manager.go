@@ -143,11 +143,16 @@ func (m *Manager) validateClientFetchURL(rawURL string) error {
 	if !isHTTPURL(rawURL) {
 		return fmt.Errorf("unsupported download URL scheme")
 	}
-	// The configured Prowlarr origin is operator-supplied, not attacker-supplied,
-	// and is normally a LAN address the outbound guard would reject.
+	// Configured operator-supplied origins (Prowlarr, BookTracker) may live on
+	// LAN/Docker reverse-proxy addresses that the outbound guard would reject.
 	if m.cfg != nil {
 		if prowlarrURL, _ := m.cfg.ProwlarrConfig(); prowlarrURL != "" {
 			if _, err := netutil.ValidateSameOriginHTTPURL(rawURL, prowlarrURL); err == nil {
+				return nil
+			}
+		}
+		if _, btURL, _, _ := m.cfg.BookTrackerConfig(); btURL != "" {
+			if _, err := netutil.ValidateSameOriginHTTPURL(rawURL, btURL); err == nil {
 				return nil
 			}
 		}

@@ -709,18 +709,14 @@ func (q *QBittorrentClient) fetchBookTrackerTorrent(rawURL string) (fetchedTorre
 			if len(via) >= 5 {
 				return fmt.Errorf("stopped after 5 redirects")
 			}
-			prev := via[len(via)-1].URL
-			if !strings.EqualFold(req.URL.Hostname(), prev.Hostname()) {
-				return fmt.Errorf("cross-host redirect blocked")
-			}
-			if strings.EqualFold(prev.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
-				return fmt.Errorf("https downgrade redirect blocked")
+			if _, err := netutil.ValidateSameOriginHTTPURL(req.URL.String(), btURL); err != nil {
+				return fmt.Errorf("redirect blocked: %w", err)
 			}
 			return nil
 		},
 	}
 
-	loginURL := base.Scheme + "://" + base.Host + "/login.php"
+	loginURL := base.Scheme + "://" + base.Host + strings.TrimRight(base.Path, "/") + "/login.php"
 	form := url.Values{
 		"login_username": {btUser},
 		"login_password": {btPass},
