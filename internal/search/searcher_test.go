@@ -268,4 +268,17 @@ func TestFilterResults(t *testing.T) {
 			t.Fatalf("CollapseDuplicateCopies collapsed distinct Cyrillic books: got %d", len(deduped))
 		}
 	})
+
+	t.Run("relevance matches author and folds yo to ye", func(t *testing.T) {
+		input := []models.SearchResult{
+			{Source: "flibusta", Title: "Четвёртое крыло [Fourth Wing]", Author: "Яррос Ребекка"},
+			{Source: "flibusta", Title: "Совсем другая книга", Author: "Другой Автор"},
+		}
+		for _, q := range []string{"Яррос", "четвертое крыло", "Яррос четвертое крыло"} {
+			filtered := FilterResults(input, q, true)
+			if len(filtered) != 1 || filtered[0].Author != "Яррос Ребекка" {
+				t.Errorf("FilterResults(query=%q) = %+v, want only Яррос Ребекка", q, filtered)
+			}
+		}
+	})
 }

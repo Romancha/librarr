@@ -32,17 +32,18 @@ func (f *Flibusta) SearchTab() string    { return "main" }
 func (f *Flibusta) DownloadType() string { return "direct" }
 
 var (
-	flEntryRe   = regexp.MustCompile(`(?s)<entry>(.*?)</entry>`)
-	flTitleRe   = regexp.MustCompile(`(?s)<title[^>]*>(.*?)</title>`)
-	flAuthorRe  = regexp.MustCompile(`(?s)<author[^>]*>.*?<name>(.*?)</name>`)
-	flLinkRe    = regexp.MustCompile(`<link[^>]*rel="http://opds-spec\.org/acquisition"[^>]*href="([^"]+)"[^>]*type="([^"]+)"[^>]*/?>`)
-	flLinkRe2   = regexp.MustCompile(`<link[^>]*type="([^"]+)"[^>]*href="([^"]+)"[^>]*rel="http://opds-spec\.org/acquisition"[^>]*/?>`)
-	flCoverRe   = regexp.MustCompile(`<link[^>]*rel="http://opds-spec\.org/image"[^>]*href="([^"]+)"`)
-	flCoverRe2  = regexp.MustCompile(`<link[^>]*href="([^"]+)"[^>]*rel="http://opds-spec\.org/image"`)
-	flTagRe     = regexp.MustCompile(`<[^>]+>`)
-	flContentRe = regexp.MustCompile(`(?s)<content[^>]*>(.*?)</content>`)
-	flSizeRe    = regexp.MustCompile(`(\d+[\.\d]*\s*[КKМMG]?[iI]?[БBb]?)`)
-	flBookIDRe  = regexp.MustCompile(`/b/(\d+)`)
+	flEntryRe    = regexp.MustCompile(`(?s)<entry>(.*?)</entry>`)
+	flTitleRe    = regexp.MustCompile(`(?s)<title[^>]*>(.*?)</title>`)
+	flAuthorRe   = regexp.MustCompile(`(?s)<author[^>]*>.*?<name>(.*?)</name>`)
+	flLinkRe     = regexp.MustCompile(`<link[^>]*rel="http://opds-spec\.org/acquisition"[^>]*href="([^"]+)"[^>]*type="([^"]+)"[^>]*/?>`)
+	flLinkRe2    = regexp.MustCompile(`<link[^>]*type="([^"]+)"[^>]*href="([^"]+)"[^>]*rel="http://opds-spec\.org/acquisition"[^>]*/?>`)
+	flCoverRe    = regexp.MustCompile(`<link[^>]*rel="http://opds-spec\.org/image"[^>]*href="([^"]+)"`)
+	flCoverRe2   = regexp.MustCompile(`<link[^>]*href="([^"]+)"[^>]*rel="http://opds-spec\.org/image"`)
+	flTagRe      = regexp.MustCompile(`<[^>]+>`)
+	flContentRe  = regexp.MustCompile(`(?s)<content[^>]*>(.*?)</content>`)
+	flSizeRe     = regexp.MustCompile(`(\d+[\.\d]*\s*[КKМMG]?[iI]?[БBb]?)`)
+	flBookIDRe   = regexp.MustCompile(`/b/(\d+)`)
+	flAuthorIDRe = regexp.MustCompile(`href="/opds/author/(\d+)"`)
 )
 
 // formatPriority defines the preferred download format order.
@@ -57,34 +58,100 @@ var formatPriority = map[string]int{
 	"text/plain":                     8,
 }
 
+func (f *Flibusta) fetchOPDS(ctx context.Context, targetURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", f.cfg.UserAgent)
+
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("flibusta request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("flibusta HTTP %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return "", fmt.Errorf("flibusta read body: %w", err)
+	}
+	return string(body), nil
+}
+
 func (f *Flibusta) Search(ctx context.Context, query string) ([]models.SearchResult, error) {
 	_, flibustaURL := f.cfg.FlibustaConfig()
 	baseURL := config.NormalizeFlibustaBaseURL(flibustaURL)
 	searchURL := fmt.Sprintf("%s/opds/search?searchType=books&searchTerm=%s",
 		baseURL, url.QueryEscape(query))
 
-	req, err := http.NewRequestWithContext(ctx, "GET", searchURL, nil)
+	content, err := f.fetchOPDS(ctx, searchURL)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", f.cfg.UserAgent)
 
-	resp, err := f.client.Do(req)
+	results := f.parseOPDSBooks(content)
+	if len(results) == 0 {
+		// Flibusta's searchType=books matches book titles only. Fall back to
+		// author search so queries by author surname still return their books.
+		results = f.searchByAuthor(ctx, baseURL, query)
+	}
+
+	slog.Debug("flibusta search complete", "query", query, "results", len(results))
+	return results, nil
+}
+
+func (f *Flibusta) searchByAuthor(ctx context.Context, baseURL, query string) []models.SearchResult {
+	authorsURL := fmt.Sprintf("%s/opds/search?searchType=authors&searchTerm=%s",
+		baseURL, url.QueryEscape(query))
+	content, err := f.fetchOPDS(ctx, authorsURL)
 	if err != nil {
-		return nil, fmt.Errorf("flibusta request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("flibusta HTTP %d", resp.StatusCode)
+		slog.Debug("flibusta author fallback failed", "query", query, "error", err)
+		return nil
 	}
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("flibusta read body: %w", err)
+	seenAuthors := make(map[string]bool)
+	var authorIDs []string
+	for _, m := range flAuthorIDRe.FindAllStringSubmatch(content, -1) {
+		if len(m) < 2 || seenAuthors[m[1]] {
+			continue
+		}
+		seenAuthors[m[1]] = true
+		authorIDs = append(authorIDs, m[1])
+		if len(authorIDs) >= 2 {
+			break
+		}
 	}
-	content := string(body)
 
+	seenBooks := make(map[string]bool)
+	var results []models.SearchResult
+	for _, id := range authorIDs {
+		booksURL := fmt.Sprintf("%s/opds/author/%s/alphabet", baseURL, id)
+		feed, err := f.fetchOPDS(ctx, booksURL)
+		if err != nil {
+			slog.Debug("flibusta author books fetch failed", "author_id", id, "error", err)
+			continue
+		}
+		for _, book := range f.parseOPDSBooks(feed) {
+			if book.SourceID != "" && seenBooks[book.SourceID] {
+				continue
+			}
+			if book.SourceID != "" {
+				seenBooks[book.SourceID] = true
+			}
+			results = append(results, book)
+			if len(results) >= 20 {
+				return results
+			}
+		}
+	}
+	return results
+}
+
+func (f *Flibusta) parseOPDSBooks(content string) []models.SearchResult {
 	entries := flEntryRe.FindAllStringSubmatch(content, -1)
 
 	var results []models.SearchResult
@@ -152,8 +219,7 @@ func (f *Flibusta) Search(ctx context.Context, query string) ([]models.SearchRes
 		})
 	}
 
-	slog.Debug("flibusta search complete", "query", query, "results", len(results))
-	return results, nil
+	return results
 }
 
 // bestAcquisitionLink finds the best download link from OPDS acquisition links.

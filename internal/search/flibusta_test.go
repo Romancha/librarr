@@ -111,3 +111,39 @@ func TestFlibustaDisabled(t *testing.T) {
 		t.Errorf("Enabled() true with empty URL; want false")
 	}
 }
+
+func TestFlibustaAuthorFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/atom+xml")
+		switch {
+		case r.URL.Path == "/opds/search" && r.URL.Query().Get("searchType") == "books":
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"></feed>`))
+		case r.URL.Path == "/opds/search" && r.URL.Query().Get("searchType") == "authors":
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">
+				<entry><title>Яррос Ребекка</title><link href="/opds/author/163152" type="application/atom+xml"/></entry>
+			</feed>`))
+		case r.URL.Path == "/opds/author/163152/alphabet":
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">
+				<entry>
+					<title>Четвёртое крыло</title>
+					<author><name>Яррос Ребекка</name></author>
+					<link rel="http://opds-spec.org/acquisition" href="/b/77777/epub" type="application/epub+zip"/>
+				</entry>
+			</feed>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{FlibustaURL: srv.URL, FlibustaEnabled: true, UserAgent: "test"}
+	f := NewFlibusta(cfg, &http.Client{Timeout: 5 * time.Second})
+
+	results, err := f.Search(context.Background(), "Яррос")
+	if err != nil {
+		t.Fatalf("Search error: %v", err)
+	}
+	if len(results) != 1 || results[0].Title != "Четвёртое крыло" || results[0].Author != "Яррос Ребекка" {
+		t.Fatalf("unexpected author fallback results: %+v", results)
+	}
+}

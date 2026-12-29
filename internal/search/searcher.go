@@ -362,7 +362,7 @@ func FilterResults(results []models.SearchResult, query string, foreignLangFilte
 		if applyForeignFilter && isForeignTitle(r.Title) && !isMultilangSource(r.Source) {
 			continue
 		}
-		if !titleRelevant(r.Title, query) {
+		if !resultRelevant(r.Title, r.Author, query) {
 			continue
 		}
 		filtered = append(filtered, r)
@@ -431,24 +431,38 @@ var stopwords = map[string]bool{
 	"or": true, "is": true, "it": true, "by": true,
 }
 
+func normalizeSearchText(s string) string {
+	return strings.ReplaceAll(strings.ToLower(s), "ё", "е")
+}
+
 func titleRelevant(title, query string) bool {
+	return resultRelevant(title, "", query)
+}
+
+func resultRelevant(title, author, query string) bool {
 	if query == "" {
 		return true
 	}
-	tLower := strings.ToLower(title)
-	qLower := strings.ToLower(query)
+	tNorm := normalizeSearchText(title)
+	aNorm := normalizeSearchText(author)
+	qNorm := normalizeSearchText(query)
 
-	// Direct substring match.
-	if strings.Contains(tLower, qLower) || strings.Contains(qLower, tLower) {
+	combined := tNorm
+	if aNorm != "" {
+		combined = tNorm + " " + aNorm
+	}
+
+	// Direct substring match against title/author, or query containing the title.
+	if strings.Contains(combined, qNorm) || (tNorm != "" && strings.Contains(qNorm, tNorm)) {
 		return true
 	}
 
-	// Word overlap check.
-	qWords := extractWords(qLower)
-	tWords := extractWords(tLower)
+	// Word overlap check across title + author.
+	qWords := extractWords(qNorm)
 	if len(qWords) == 0 {
 		return true
 	}
+	tWords := extractWords(combined)
 
 	overlap := 0
 	for w := range qWords {
@@ -463,7 +477,7 @@ func titleRelevant(title, query string) bool {
 func extractWords(s string) map[string]bool {
 	words := make(map[string]bool)
 	for _, w := range wordRe.FindAllString(s, -1) {
-		w = strings.ToLower(w)
+		w = normalizeSearchText(w)
 		if !stopwords[w] && utf8.RuneCountInString(w) > 1 {
 			words[w] = true
 		}

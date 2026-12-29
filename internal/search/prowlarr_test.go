@@ -416,3 +416,17 @@ func TestProwlarr_TruncatedJSON(t *testing.T) {
 		t.Errorf("expected decode error, got: %v", err)
 	}
 }
+
+func TestProwlarr_AudiobookSearchVariants(t *testing.T) {
+	p := NewProwlarr(&config.Config{}, http.DefaultClient, "audiobook")
+
+	latin := p.searchVariants("Fourth Wing", p.categoriesForTab())
+	if len(latin) != 2 || latin[1].query != "Fourth Wing audiobook" {
+		t.Errorf("latin variants = %+v, want fallback 'Fourth Wing audiobook'", latin)
+	}
+
+	cyr := p.searchVariants("четвертое крыло", p.categoriesForTab())
+	if len(cyr) != 2 || cyr[1].query != "четвертое крыло аудиокнига" {
+		t.Errorf("cyrillic variants = %+v, want fallback 'четвертое крыло аудиокнига'", cyr)
+	}
+}

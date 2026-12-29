@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"unicode"
 
 	"github.com/JeremiahM37/librarr/internal/config"
 	"github.com/JeremiahM37/librarr/internal/models"
@@ -93,12 +94,25 @@ type prowlarrSearchParams struct {
 	limit      int
 }
 
+func hasCyrillic(s string) bool {
+	for _, ch := range s {
+		if unicode.In(ch, unicode.Cyrillic) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Prowlarr) searchVariants(query string, categories []string) []prowlarrSearchParams {
 	switch p.tab {
 	case "audiobook":
+		suffix := " audiobook"
+		if hasCyrillic(query) {
+			suffix = " аудиокнига"
+		}
 		return []prowlarrSearchParams{
 			{query: query, categories: categories, limit: 50},
-			{query: query + " audiobook", categories: nil, limit: 30},
+			{query: query + suffix, categories: nil, limit: 30},
 		}
 	case "manga":
 		return []prowlarrSearchParams{
