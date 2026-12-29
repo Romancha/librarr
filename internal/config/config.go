@@ -40,10 +40,10 @@ type Config struct {
 	ProwlarrAPIKey string
 
 	// File Organization
-	FileOrgEnabled   bool
-	EbookDir         string
-	AudiobookDir     string
-	MangaDir         string
+	FileOrgEnabled       bool
+	EbookDir             string
+	AudiobookDir         string
+	MangaDir             string
 	IncomingDir          string
 	AudiobookIncomingDir string
 	MangaIncomingDir     string
@@ -392,10 +392,10 @@ func buildFromEnv() *Config {
 		ProwlarrURL:    getEnv("PROWLARR_URL", ""),
 		ProwlarrAPIKey: getEnv("PROWLARR_API_KEY", ""),
 
-		FileOrgEnabled:   getEnvBool("FILE_ORG_ENABLED", true),
-		EbookDir:         getEnv("EBOOK_DIR", "/books/ebooks"),
-		AudiobookDir:     getEnv("AUDIOBOOK_DIR", "/books/audiobooks"),
-		MangaDir:         getEnv("MANGA_DIR", "/books/manga"),
+		FileOrgEnabled:       getEnvBool("FILE_ORG_ENABLED", true),
+		EbookDir:             getEnv("EBOOK_DIR", "/books/ebooks"),
+		AudiobookDir:         getEnv("AUDIOBOOK_DIR", "/books/audiobooks"),
+		MangaDir:             getEnv("MANGA_DIR", "/books/manga"),
 		IncomingDir:          getEnv("INCOMING_DIR", "/data/incoming"),
 		AudiobookIncomingDir: getEnv("AUDIOBOOK_INCOMING_DIR", ""),
 		MangaIncomingDir:     getEnv("MANGA_INCOMING_DIR", "/data/manga-incoming"),
@@ -873,13 +873,13 @@ func (c *Config) boolSettingFields() map[string]*bool {
 
 func (c *Config) intSettingFields() (positiveInts map[string]*int, zeroOKInts map[string]*int) {
 	return map[string]*int{
-			"wishlist_cleanup_interval_hours": &c.WishlistCleanupIntervalHours,
-			"scheduler_interval_hours":        &c.SchedulerIntervalHours,
-			"author_check_interval_days":      &c.AuthorCheckIntervalDays,
-		}, map[string]*int{
-			"scheduler_min_score":          &c.SchedulerMinScore,
-			"scheduler_item_delay_seconds": &c.SchedulerItemDelaySeconds,
-		}
+		"wishlist_cleanup_interval_hours": &c.WishlistCleanupIntervalHours,
+		"scheduler_interval_hours":        &c.SchedulerIntervalHours,
+		"author_check_interval_days":      &c.AuthorCheckIntervalDays,
+	}, map[string]*int{
+		"scheduler_min_score":          &c.SchedulerMinScore,
+		"scheduler_item_delay_seconds": &c.SchedulerItemDelaySeconds,
+	}
 }
 
 func (c *Config) captureEnvBaselineLocked() {
