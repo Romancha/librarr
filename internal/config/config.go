@@ -872,14 +872,16 @@ func (c *Config) boolSettingFields() map[string]*bool {
 }
 
 func (c *Config) intSettingFields() (positiveInts map[string]*int, zeroOKInts map[string]*int) {
-	return map[string]*int{
+	positiveInts = map[string]*int{
 		"wishlist_cleanup_interval_hours": &c.WishlistCleanupIntervalHours,
 		"scheduler_interval_hours":        &c.SchedulerIntervalHours,
 		"author_check_interval_days":      &c.AuthorCheckIntervalDays,
-	}, map[string]*int{
+	}
+	zeroOKInts = map[string]*int{
 		"scheduler_min_score":          &c.SchedulerMinScore,
 		"scheduler_item_delay_seconds": &c.SchedulerItemDelaySeconds,
 	}
+	return positiveInts, zeroOKInts
 }
 
 func (c *Config) captureEnvBaselineLocked() {
