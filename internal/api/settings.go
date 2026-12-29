@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1177,7 +1178,7 @@ func (s *Server) handleTestBookTracker(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusFound {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusFound && resp.StatusCode != http.StatusSeeOther {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"success": false, "status": resp.StatusCode,
 			"error": fmt.Sprintf("HTTP %d", resp.StatusCode),
@@ -1365,7 +1366,7 @@ func (s *Server) handleTestAnnas(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"success": false, "error": "Failed to read response",
@@ -1392,9 +1393,13 @@ func (s *Server) handleTestAnnas(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !strings.Contains(lower, "/md5/") &&
-		!strings.Contains(lower, "anna's archive") &&
-		!strings.Contains(lower, "anna’s archive") {
+	unescaped := html.UnescapeString(lower)
+	hasBrand := strings.Contains(unescaped, "anna's archive") ||
+		strings.Contains(unescaped, "anna’s archive")
+	hasSearchStructure := strings.Contains(lower, `action="/search"`) ||
+		strings.Contains(lower, "js-aarecord") ||
+		strings.Contains(lower, `name="q"`)
+	if !strings.Contains(lower, "/md5/") && !(hasBrand && hasSearchStructure) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"success": false, "status": resp.StatusCode,
 			"error": "Response does not look like an Anna's Archive page",

@@ -218,7 +218,7 @@ export const en = {
   field_audiobook_incoming_dir: "Incoming audiobooks directory (optional)",
   clear_field_hint:
     "Clearing a field reverts it to its environment or built-in default.",
-  shared_toggle_hint: "Shared switch across all ThePirateBay tabs",
+  shared_toggle_hint: "Shared switch across all {source} tabs",
   s_integrations: "Integrations",
   field_url: "URL",
   field_domain: "Domain",

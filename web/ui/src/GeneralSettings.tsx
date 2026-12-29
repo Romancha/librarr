@@ -189,6 +189,11 @@ const sourceIntegrationMap: Record<string, string> = {
   booktracker_audiobook: "booktracker",
   zlibrary: "zlibrary",
 };
+const sharedToggleLabels: Record<string, string> = {
+  tpb_enabled: "ThePirateBay",
+  annas_archive_enabled: "Anna’s Archive",
+  booktracker_enabled: "BookTracker",
+};
 const integrationByName: Record<string, IntegrationDef> = Object.fromEntries(
   integrations.map((def) => [def.name, def]),
 );
@@ -230,6 +235,7 @@ const isSensitive = (key: string) => /pass|token|secret|api_key/.test(key);
 export function GeneralSettings() {
   const { t, locale } = useTranslation();
   const [data, setData] = useState<Settings>({});
+  const [serverData, setServerData] = useState<Settings>({});
   const [sources, setSources] = useState<Source[]>([]);
   const [config, setConfig] = useState<Record<string, unknown>>({});
   const [scheduler, setScheduler] = useState<{
@@ -249,6 +255,17 @@ export function GeneralSettings() {
   const cardEditSeqRef = useRef<Record<string, number>>({});
   const testSeqRef = useRef<Record<string, number>>({});
   const testAbortRef = useRef<Record<string, AbortController>>({});
+  function commitServerData(next: Settings) {
+    serverDataRef.current = next;
+    setServerData(next);
+  }
+  function maskSubmittedValue(key: string, submitted: Value | undefined): Value {
+    return isSensitive(key) &&
+      typeof submitted === "string" &&
+      submitted !== ""
+      ? "--------"
+      : (submitted ?? "");
+  }
   function cancelTest(name: string) {
     testSeqRef.current[name] = (testSeqRef.current[name] || 0) + 1;
     testAbortRef.current[name]?.abort();
@@ -258,7 +275,7 @@ export function GeneralSettings() {
     const gen = ++loadGenRef.current;
     const fresh = await api<Settings>("/api/settings");
     if (loadGenRef.current !== gen) return;
-    serverDataRef.current = fresh;
+    commitServerData(fresh);
     setData((old) => {
       if (dirtyKeysRef.current.size === 0) return fresh;
       const merged: Settings = { ...fresh };
@@ -352,9 +369,14 @@ export function GeneralSettings() {
         let fresh: Settings | null = null;
         try {
           fresh = await api<Settings>("/api/settings");
-          serverDataRef.current = fresh;
+          commitServerData(fresh);
         } catch {
           fresh = null;
+          const patchedServer: Settings = { ...serverDataRef.current };
+          for (const key of Object.keys(payload)) {
+            patchedServer[key] = maskSubmittedValue(key, payload[key]);
+          }
+          commitServerData(patchedServer);
         }
         setData((old) => {
           const editedNow = isCardEdited();
@@ -368,13 +390,7 @@ export function GeneralSettings() {
               if (fresh) {
                 next[key] = fresh[key] ?? payload[key] ?? "";
               } else {
-                const submitted = payload[key];
-                next[key] =
-                  isSensitive(key) &&
-                  typeof submitted === "string" &&
-                  submitted !== ""
-                    ? "--------"
-                    : (submitted ?? "");
+                next[key] = maskSubmittedValue(key, payload[key]);
               }
             }
           }
@@ -382,10 +398,12 @@ export function GeneralSettings() {
         });
         await refreshRuntimeViews();
       } else if (!isCardEdited()) {
+        const patchedServer: Settings = { ...serverDataRef.current };
         for (const key of Object.keys(payload)) {
           dirtyKeysRef.current.delete(key);
-          serverDataRef.current[key] = payload[key]!;
+          patchedServer[key] = maskSubmittedValue(key, payload[key]);
         }
+        commitServerData(patchedServer);
       }
       const savedText = t("settings_saved");
       setNotice(savedText);
@@ -730,7 +748,7 @@ export function GeneralSettings() {
             const saveInfo = cardStatus[name];
             const isSavingCard = busy === `integration:${name}`;
             const isTestingCard = testInfo?.state === "testing";
-            const savedReady = loaded && hasRequiredFields(def, serverDataRef.current);
+            const savedReady = loaded && hasRequiredFields(def, serverData);
             const isToggleOn = !!enabledKey && data[enabledKey] === true;
             return (
               <form
@@ -858,7 +876,7 @@ export function GeneralSettings() {
             const integrationReady =
               !!integrationDef &&
               loaded &&
-              hasRequiredFields(integrationDef, serverDataRef.current);
+              hasRequiredFields(integrationDef, serverData);
             const directToggleKey = source.name
               ? sourceToggleKeys[source.name]
               : undefined;
@@ -871,7 +889,9 @@ export function GeneralSettings() {
               toggleKey && toggleKey in data
                 ? data[toggleKey] === true
                 : source.enabled !== false;
-            const isSharedTPB = toggleKey === "tpb_enabled";
+            const sharedLabel = toggleKey
+              ? sharedToggleLabels[toggleKey]
+              : undefined;
             return (
               <div
                 key={source.name || index}
@@ -888,7 +908,11 @@ export function GeneralSettings() {
                 {toggleKey ? (
                   <label
                     className="flex items-center gap-1.5 text-sm"
-                    title={isSharedTPB ? t("shared_toggle_hint") : undefined}
+                    title={
+                      sharedLabel
+                        ? t("shared_toggle_hint", { source: sharedLabel })
+                        : undefined
+                    }
                   >
                     <input
                       id={`source-toggle-${source.name}`}
@@ -905,7 +929,7 @@ export function GeneralSettings() {
                     />
                     {isEnabled ? t("enabled") : t("disabled")}
                   </label>
-                ) : integrationDef ? (
+                ) : loaded && integrationDef ? (
                   <button
                     type="button"
                     className="text-sm text-indigo-400 hover:text-indigo-300 underline"
@@ -923,7 +947,13 @@ export function GeneralSettings() {
                       if (firstMissing) {
                         document
                           .getElementById(`setting-${firstMissing}`)
-                          ?.focus();
+                          ?.focus({ preventScroll: true });
+                      } else {
+                        cardEl
+                          ?.querySelector<HTMLButtonElement>(
+                            '[data-action="saveIntegration"]',
+                          )
+                          ?.focus({ preventScroll: true });
                       }
                     }}
                   >

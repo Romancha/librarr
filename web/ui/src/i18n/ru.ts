@@ -207,7 +207,7 @@ export const ru: Partial<Record<TranslationKey, Message>> = {
   field_audiobook_incoming_dir: "Папка входящих аудиокниг (опционально)",
   clear_field_hint:
     "Очистка поля возвращает значение из переменных окружения или встроенное по умолчанию.",
-  shared_toggle_hint: "Общий переключатель для всех вкладок ThePirateBay",
+  shared_toggle_hint: "Общий переключатель для всех вкладок {source}",
   s_integrations: "Интеграции",
   field_url: "URL",
   field_domain: "Домен",

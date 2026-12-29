@@ -217,7 +217,7 @@ export const fr: Record<TranslationKey, Message> = {
   clear_field_hint:
     "Effacer un champ le rétablit à sa valeur d'environnement ou par défaut.",
   shared_toggle_hint:
-    "Interrupteur partagé entre tous les onglets ThePirateBay",
+    "Interrupteur partagé entre tous les onglets {source}",
   s_integrations: "Intégrations",
   field_url: "URL",
   field_domain: "Domaine",

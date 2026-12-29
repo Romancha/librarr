@@ -1275,6 +1275,21 @@ func TestTestEndpoints_SearchSources(t *testing.T) {
 			t.Fatalf("booktracker cross-host masked secret = (%d, %v), want success=false", code, resp)
 		}
 		s.cfg.BookTrackerURL = ""
+
+		// HTTP 303 See Other with auth cookie should also be accepted.
+		seeOtherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.SetCookie(w, &http.Cookie{Name: "bb_data", Value: "session303", Path: "/"})
+			http.Redirect(w, r, "/index.php", http.StatusSeeOther)
+		}))
+		defer seeOtherSrv.Close()
+		code, resp = postTestEndpoint(t, s.handleTestBookTracker, "/api/test/booktracker", map[string]string{
+			"booktracker_url":  seeOtherSrv.URL,
+			"booktracker_user": "reader",
+			"booktracker_pass": "pass",
+		})
+		if code != http.StatusOK || resp["success"] != true {
+			t.Fatalf("booktracker 303 login test = (%d, %v), want success=true", code, resp)
+		}
 	})
 
 	t.Run("booktracker and zlibrary do not replay POST credentials across 307 redirects", func(t *testing.T) {
@@ -1376,6 +1391,21 @@ func TestTestEndpoints_SearchSources(t *testing.T) {
 		}))
 		defer ispSrv.Close()
 
+		ispBlockMentionSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`<html><title>Blocked</title><body>Access to Anna's Archive is restricted by your ISP.</body></html>`))
+		}))
+		defer ispBlockMentionSrv.Close()
+
+		escapedEmptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`<html><title>Search - Anna&#39;s Archive</title><body><form action="/search"><input name="q"/></form></body></html>`))
+		}))
+		defer escapedEmptySrv.Close()
+
+		largeHeadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`<html><head>` + strings.Repeat("<!-- pad -->", 7000) + `</head><body><a href="/md5/abc">Book</a></body></html>`))
+		}))
+		defer largeHeadSrv.Close()
+
 		errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 		}))
@@ -1386,6 +1416,20 @@ func TestTestEndpoints_SearchSources(t *testing.T) {
 		})
 		if code != http.StatusOK || resp["success"] != true {
 			t.Fatalf("annas ok test = (%d, %v), want success=true", code, resp)
+		}
+
+		code, resp = postTestEndpoint(t, s.handleTestAnnas, "/api/test/annas", map[string]string{
+			"annas_archive_domain": strings.TrimPrefix(escapedEmptySrv.URL, "http://"),
+		})
+		if code != http.StatusOK || resp["success"] != true {
+			t.Fatalf("annas escaped-entity search page = (%d, %v), want success=true", code, resp)
+		}
+
+		code, resp = postTestEndpoint(t, s.handleTestAnnas, "/api/test/annas", map[string]string{
+			"annas_archive_domain": strings.TrimPrefix(largeHeadSrv.URL, "http://"),
+		})
+		if code != http.StatusOK || resp["success"] != true {
+			t.Fatalf("annas large head (>64KiB) = (%d, %v), want success=true", code, resp)
 		}
 
 		code, resp = postTestEndpoint(t, s.handleTestAnnas, "/api/test/annas", map[string]string{
@@ -1400,6 +1444,13 @@ func TestTestEndpoints_SearchSources(t *testing.T) {
 		})
 		if code != http.StatusOK || resp["success"] != false {
 			t.Fatalf("annas non-Anna 200 test = (%d, %v), want success=false", code, resp)
+		}
+
+		code, resp = postTestEndpoint(t, s.handleTestAnnas, "/api/test/annas", map[string]string{
+			"annas_archive_domain": strings.TrimPrefix(ispBlockMentionSrv.URL, "http://"),
+		})
+		if code != http.StatusOK || resp["success"] != false {
+			t.Fatalf("annas ISP block mentioning brand = (%d, %v), want success=false", code, resp)
 		}
 
 		code, resp = postTestEndpoint(t, s.handleTestAnnas, "/api/test/annas", map[string]string{
