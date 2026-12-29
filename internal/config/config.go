@@ -44,8 +44,9 @@ type Config struct {
 	EbookDir         string
 	AudiobookDir     string
 	MangaDir         string
-	IncomingDir      string
-	MangaIncomingDir string
+	IncomingDir          string
+	AudiobookIncomingDir string
+	MangaIncomingDir     string
 
 	// Torznab
 	TorznabAPIKey string
@@ -53,6 +54,9 @@ type Config struct {
 	// Anna's Archive
 	AnnasArchiveDomain    string
 	AnnasArchiveSecretKey string // AA account secret key for /dyn/api/fast_download.json
+	// AnnasArchiveDisabled is inverted so zero-value Config structs in tests
+	// keep Anna's Archive enabled whenever AnnasArchiveDomain is set.
+	AnnasArchiveDisabled bool
 
 	// Sources is the runtime indexer-endpoint registry. Drivers read URLs,
 	// mirrors, and per-site config from here instead of from hardcoded
@@ -258,10 +262,15 @@ type Config struct {
 	// POST /api/settings against concurrent reads by background workers and
 	// HTTP handlers.
 	mu sync.RWMutex
-	// envBaseline holds the normalized env-layer string values captured before
-	// settings.json overrides are applied, so clearing a UI field reverts to
-	// the env fallback immediately without restarting.
-	envBaseline map[string]string
+	// envBaseline holds the normalized env-layer string/bool/int/import_mode
+	// values captured before settings.json overrides are applied, so clearing
+	// a UI field or reloading settings.json reverts to the env fallback
+	// immediately without restarting.
+	envBaseline           map[string]string
+	envBoolBaseline       map[string]bool
+	envIntBaseline        map[string]int
+	envImportModeBaseline string
+	envAnnasDisabled      bool
 }
 
 // RLock acquires a read lock on runtime-updatable config fields.
@@ -387,13 +396,15 @@ func buildFromEnv() *Config {
 		EbookDir:         getEnv("EBOOK_DIR", "/books/ebooks"),
 		AudiobookDir:     getEnv("AUDIOBOOK_DIR", "/books/audiobooks"),
 		MangaDir:         getEnv("MANGA_DIR", "/books/manga"),
-		IncomingDir:      getEnv("INCOMING_DIR", "/data/incoming"),
-		MangaIncomingDir: getEnv("MANGA_INCOMING_DIR", "/data/manga-incoming"),
+		IncomingDir:          getEnv("INCOMING_DIR", "/data/incoming"),
+		AudiobookIncomingDir: getEnv("AUDIOBOOK_INCOMING_DIR", ""),
+		MangaIncomingDir:     getEnv("MANGA_INCOMING_DIR", "/data/manga-incoming"),
 
 		TorznabAPIKey: getEnv("TORZNAB_API_KEY", ""),
 
 		AnnasArchiveDomain:    annasDomain,
 		AnnasArchiveSecretKey: firstNonEmpty(getEnv("ANNAS_ARCHIVE_SECRET_KEY", ""), getEnv("AA_DONATOR_KEY", "")),
+		AnnasArchiveDisabled:  !getEnvBool("ANNAS_ARCHIVE_ENABLED", true),
 
 		CircuitBreakerThreshold: getEnvInt("CIRCUIT_BREAKER_THRESHOLD", 3),
 		CircuitBreakerTimeout:   getEnvInt("CIRCUIT_BREAKER_TIMEOUT", 300),
@@ -736,6 +747,13 @@ func (c *Config) CalibreConfig() (url, libPath string) {
 	return c.CalibreURL, c.CalibreLibraryPath
 }
 
+// HasAnnasArchive returns true if Anna's Archive is enabled and has a domain.
+func (c *Config) HasAnnasArchive() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.AnnasArchiveDisabled && c.AnnasArchiveDomain != ""
+}
+
 // HasFlibusta returns true if Flibusta is configured and enabled.
 func (c *Config) HasFlibusta() bool {
 	c.mu.RLock()
@@ -752,7 +770,16 @@ func (c *Config) HasZLibrary() bool {
 
 // HasBookTracker returns true if BookTracker is configured and enabled.
 func (c *Config) HasBookTracker() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.BookTrackerEnabled && c.BookTrackerURL != "" && c.BookTrackerUser != "" && c.BookTrackerPass != ""
+}
+
+// HasTPB returns true if ThePirateBay is enabled.
+func (c *Config) HasTPB() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.TPBEnabled
 }
 
 // stringSettingFields maps settings.json string keys to their corresponding
@@ -762,6 +789,12 @@ func (c *Config) stringSettingFields() map[string]*string {
 		"qb_url":                    &c.QBUrl,
 		"qb_user":                   &c.QBUser,
 		"qb_pass":                   &c.QBPass,
+		"qb_save_path":              &c.QBSavePath,
+		"qb_category":               &c.QBCategory,
+		"qb_audiobook_save_path":    &c.QBAudiobookSavePath,
+		"qb_audiobook_category":     &c.QBAudiobookCategory,
+		"qb_manga_save_path":        &c.QBMangaSavePath,
+		"qb_manga_category":         &c.QBMangaCategory,
 		"transmission_url":          &c.TransmissionURL,
 		"transmission_user":         &c.TransmissionUser,
 		"transmission_pass":         &c.TransmissionPass,
@@ -802,9 +835,51 @@ func (c *Config) stringSettingFields() map[string]*string {
 		"audiobook_dir":             &c.AudiobookDir,
 		"manga_dir":                 &c.MangaDir,
 		"incoming_dir":              &c.IncomingDir,
+		"audiobook_incoming_dir":    &c.AudiobookIncomingDir,
 		"manga_incoming_dir":        &c.MangaIncomingDir,
 		"flibusta_url":              &c.FlibustaURL,
+		"zlibrary_url":              &c.ZLibraryURL,
+		"zlibrary_email":            &c.ZLibraryEmail,
+		"zlibrary_password":         &c.ZLibraryPassword,
+		"booktracker_url":           &c.BookTrackerURL,
+		"booktracker_user":          &c.BookTrackerUser,
+		"booktracker_pass":          &c.BookTrackerPass,
 	}
+}
+
+func (c *Config) boolSettingFields() map[string]*bool {
+	return map[string]*bool{
+		"file_org_enabled":            &c.FileOrgEnabled,
+		"rate_limit_enabled":          &c.RateLimitEnabled,
+		"metrics_enabled":             &c.MetricsEnabled,
+		"webnovel_enabled":            &c.WebNovelEnabled,
+		"mangadex_enabled":            &c.MangaDexEnabled,
+		"flibusta_enabled":            &c.FlibustaEnabled,
+		"zlibrary_enabled":            &c.ZLibraryEnabled,
+		"booktracker_enabled":         &c.BookTrackerEnabled,
+		"tpb_enabled":                 &c.TPBEnabled,
+		"remove_torrent_after_import": &c.RemoveTorrentAfterImport,
+		"foreign_lang_filter":         &c.ForeignLangFilter,
+		"wishlist_cleanup_enabled":    &c.WishlistCleanupEnabled,
+		"wishlist_cleanup_dry_run":    &c.WishlistCleanupDryRun,
+		"scheduler_enabled":           &c.SchedulerEnabled,
+		"scheduler_auto_download":     &c.SchedulerAutoDownload,
+		"auto_upgrade_enabled":        &c.AutoUpgradeEnabled,
+		"upgrade_keep_old_files":      &c.UpgradeKeepOldFiles,
+		"author_monitor_enabled":      &c.AuthorMonitorEnabled,
+		"author_monitor_auto_add":     &c.AuthorMonitorAutoAdd,
+	}
+}
+
+func (c *Config) intSettingFields() (positiveInts map[string]*int, zeroOKInts map[string]*int) {
+	return map[string]*int{
+			"wishlist_cleanup_interval_hours": &c.WishlistCleanupIntervalHours,
+			"scheduler_interval_hours":        &c.SchedulerIntervalHours,
+			"author_check_interval_days":      &c.AuthorCheckIntervalDays,
+		}, map[string]*int{
+			"scheduler_min_score":          &c.SchedulerMinScore,
+			"scheduler_item_delay_seconds": &c.SchedulerItemDelaySeconds,
+		}
 }
 
 func (c *Config) captureEnvBaselineLocked() {
@@ -813,6 +888,21 @@ func (c *Config) captureEnvBaselineLocked() {
 	for key, ptr := range fields {
 		c.envBaseline[key] = *ptr
 	}
+	boolFields := c.boolSettingFields()
+	c.envBoolBaseline = make(map[string]bool, len(boolFields))
+	for key, ptr := range boolFields {
+		c.envBoolBaseline[key] = *ptr
+	}
+	posInts, zeroInts := c.intSettingFields()
+	c.envIntBaseline = make(map[string]int, len(posInts)+len(zeroInts))
+	for key, ptr := range posInts {
+		c.envIntBaseline[key] = *ptr
+	}
+	for key, ptr := range zeroInts {
+		c.envIntBaseline[key] = *ptr
+	}
+	c.envImportModeBaseline = c.ImportMode
+	c.envAnnasDisabled = c.AnnasArchiveDisabled
 }
 
 func isBaseURLSettingKey(key string) bool {
@@ -853,6 +943,28 @@ func (c *Config) FlibustaConfig() (enabled bool, url string) {
 	return c.FlibustaEnabled, c.FlibustaURL
 }
 
+// BookTrackerConfig returns a consistent snapshot of BookTracker settings.
+func (c *Config) BookTrackerConfig() (enabled bool, url, user, pass string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.BookTrackerEnabled, c.BookTrackerURL, c.BookTrackerUser, c.BookTrackerPass
+}
+
+// ZLibraryConfig returns a consistent snapshot of Z-Library settings.
+func (c *Config) ZLibraryConfig() (enabled bool, url, email, pass string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.ZLibraryEnabled, c.ZLibraryURL, c.ZLibraryEmail, c.ZLibraryPassword
+}
+
+// QBPaths returns a consistent snapshot of qBittorrent / torrent client save
+// paths and categories.
+func (c *Config) QBPaths() (savePath, category, audiobookSavePath, audiobookCategory, mangaSavePath, mangaCategory string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.QBSavePath, c.QBCategory, c.QBAudiobookSavePath, c.QBAudiobookCategory, c.QBMangaSavePath, c.QBMangaCategory
+}
+
 // LibraryDirs returns a consistent snapshot of the ebook, audiobook, and manga
 // library root directories.
 func (c *Config) LibraryDirs() (ebook, audiobook, manga string) {
@@ -875,7 +987,13 @@ func (c *Config) IncomingDirs() (incoming, mangaIncoming string) {
 func (c *Config) ApplyRuntimeStringSettings(data map[string]interface{}) map[string]bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.ApplyRuntimeStringSettingsLocked(data)
+}
 
+// ApplyRuntimeStringSettingsLocked is like ApplyRuntimeStringSettings, for
+// callers already holding c.Lock() so boolean and string updates can be
+// applied atomically without a torn snapshot window.
+func (c *Config) ApplyRuntimeStringSettingsLocked(data map[string]interface{}) map[string]bool {
 	if c.envBaseline == nil {
 		c.captureEnvBaselineLocked()
 	}
@@ -894,7 +1012,7 @@ func (c *Config) ApplyRuntimeStringSettings(data map[string]interface{}) map[str
 		if key == "torrent_client" {
 			s = NormalizeTorrentClient(s)
 		} else if isBaseURLSettingKey(key) {
-			s = NormalizeBaseURL(s)
+			s = NormalizeSettingURL(key, s)
 		} else if key == "annas_archive_domain" {
 			s = sources.NormalizeDomain(s)
 		}
@@ -938,7 +1056,7 @@ func (c *Config) applySettingsFileOverrides() {
 		if key == "torrent_client" {
 			s = NormalizeTorrentClient(s)
 		} else if isBaseURLSettingKey(key) {
-			s = NormalizeBaseURL(s)
+			s = NormalizeSettingURL(key, s)
 		} else if key == "annas_archive_domain" {
 			s = sources.NormalizeDomain(s)
 		}
@@ -960,25 +1078,7 @@ func (c *Config) applySettingsFileOverrides() {
 		}
 	}
 
-	boolPtrs := map[string]*bool{
-		"file_org_enabled":            &c.FileOrgEnabled,
-		"rate_limit_enabled":          &c.RateLimitEnabled,
-		"metrics_enabled":             &c.MetricsEnabled,
-		"webnovel_enabled":            &c.WebNovelEnabled,
-		"mangadex_enabled":            &c.MangaDexEnabled,
-		"flibusta_enabled":            &c.FlibustaEnabled,
-		"zlibrary_enabled":            &c.ZLibraryEnabled,
-		"remove_torrent_after_import": &c.RemoveTorrentAfterImport,
-		"foreign_lang_filter":         &c.ForeignLangFilter,
-		"wishlist_cleanup_enabled":    &c.WishlistCleanupEnabled,
-		"wishlist_cleanup_dry_run":    &c.WishlistCleanupDryRun,
-		"scheduler_enabled":           &c.SchedulerEnabled,
-		"scheduler_auto_download":     &c.SchedulerAutoDownload,
-		"auto_upgrade_enabled":        &c.AutoUpgradeEnabled,
-		"upgrade_keep_old_files":      &c.UpgradeKeepOldFiles,
-		"author_monitor_enabled":      &c.AuthorMonitorEnabled,
-		"author_monitor_auto_add":     &c.AuthorMonitorAutoAdd,
-	}
+	boolPtrs := c.boolSettingFields()
 	for key, fieldPtr := range boolPtrs {
 		v, ok := raw[key]
 		if !ok {
@@ -990,18 +1090,11 @@ func (c *Config) applySettingsFileOverrides() {
 		}
 		*fieldPtr = b
 	}
+	if b, ok := raw["annas_archive_enabled"].(bool); ok {
+		c.AnnasArchiveDisabled = !b
+	}
 
-	intPtrs := map[string]*int{
-		"wishlist_cleanup_interval_hours": &c.WishlistCleanupIntervalHours,
-		"scheduler_interval_hours":        &c.SchedulerIntervalHours,
-		"author_check_interval_days":      &c.AuthorCheckIntervalDays,
-	}
-	// Zero is meaningful for these two (no confidence gate, no pause), so
-	// they bypass the >= 1 rule the other integers use.
-	zeroOKInts := map[string]*int{
-		"scheduler_min_score":          &c.SchedulerMinScore,
-		"scheduler_item_delay_seconds": &c.SchedulerItemDelaySeconds,
-	}
+	intPtrs, zeroOKInts := c.intSettingFields()
 	for key, fieldPtr := range zeroOKInts {
 		switch n := raw[key].(type) {
 		case float64:
@@ -1111,6 +1204,22 @@ func (c *Config) ReloadSettingsFile() {
 	if c.envBaseline != nil {
 		for key, ptr := range c.stringSettingFields() {
 			*ptr = c.envBaseline[key]
+		}
+	}
+	if c.envBoolBaseline != nil {
+		for key, ptr := range c.boolSettingFields() {
+			*ptr = c.envBoolBaseline[key]
+		}
+		c.AnnasArchiveDisabled = c.envAnnasDisabled
+		c.ImportMode = c.envImportModeBaseline
+	}
+	if c.envIntBaseline != nil {
+		posInts, zeroInts := c.intSettingFields()
+		for key, ptr := range posInts {
+			*ptr = c.envIntBaseline[key]
+		}
+		for key, ptr := range zeroInts {
+			*ptr = c.envIntBaseline[key]
 		}
 	}
 	c.applySettingsFileOverrides()

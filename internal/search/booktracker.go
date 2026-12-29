@@ -26,20 +26,38 @@ type BookTracker struct {
 	tab        string // "main" or "audiobook"
 
 	mu        sync.Mutex
+	authGen   uint64
 	loggedIn  bool
 	loginTime time.Time
 }
 
+func newBookTrackerHTTPClient() *http.Client {
+	jar, _ := cookiejar.New(nil)
+	return &http.Client{
+		Timeout: 30 * time.Second,
+		Jar:     jar,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("stopped after 5 redirects")
+			}
+			prev := via[len(via)-1].URL
+			if !strings.EqualFold(req.URL.Hostname(), prev.Hostname()) {
+				return fmt.Errorf("cross-host redirect blocked")
+			}
+			if strings.EqualFold(prev.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("https downgrade redirect blocked")
+			}
+			return nil
+		},
+	}
+}
+
 // NewBookTracker creates a new BookTracker searcher for the given tab.
 func NewBookTracker(cfg *config.Config, _ *http.Client, tab string) *BookTracker {
-	jar, _ := cookiejar.New(nil)
 	return &BookTracker{
-		cfg: cfg,
-		authClient: &http.Client{
-			Timeout: 30 * time.Second,
-			Jar:     jar,
-		},
-		tab: tab,
+		cfg:        cfg,
+		authClient: newBookTrackerHTTPClient(),
+		tab:        tab,
 	}
 }
 
@@ -53,8 +71,39 @@ func (b *BookTracker) Name() string {
 func (b *BookTracker) Label() string { return "BookTracker" }
 
 func (b *BookTracker) Enabled() bool {
-	return b.cfg.BookTrackerEnabled && b.cfg.BookTrackerURL != "" &&
-		b.cfg.BookTrackerUser != "" && b.cfg.BookTrackerPass != ""
+	return b.cfg.HasBookTracker()
+}
+
+// ResetAuth clears the cached BookTracker session and cookie jar so updated
+// credentials or URLs take effect immediately without waiting on in-flight HTTP.
+func (b *BookTracker) ResetAuth() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.authGen++
+	b.loggedIn = false
+	b.loginTime = time.Time{}
+	b.authClient = newBookTrackerHTTPClient()
+}
+
+func (b *BookTracker) getAuthClient() *http.Client {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.authClient
+}
+
+// HasBookTrackerSessionCookie checks whether cookies contain an authenticated
+// phpBB/TorrentPier session cookie (excluding anonymous *_sid cookies).
+func HasBookTrackerSessionCookie(cookies []*http.Cookie) bool {
+	for _, c := range cookies {
+		n := strings.ToLower(c.Name)
+		if strings.Contains(n, "_data") || strings.Contains(n, "bb_t") ||
+			strings.HasSuffix(n, "_u") || strings.HasSuffix(n, "_k") {
+			if c.Value != "" && c.Value != "0" && c.Value != "a%3A0%3A%7B%7D" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (b *BookTracker) SearchTab() string { return b.tab }
@@ -80,23 +129,38 @@ func (b *BookTracker) forumIDForTab() string {
 }
 
 // login authenticates to BookTracker and caches the session for 30 minutes.
-func (b *BookTracker) login() error {
+// Network I/O runs without holding b.mu so ResetAuth() never blocks on a hung mirror.
+func (b *BookTracker) login(ctx context.Context) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
 	if b.loggedIn && time.Since(b.loginTime) < 30*time.Minute {
+		b.mu.Unlock()
 		return nil
 	}
+	gen := b.authGen
+	client := b.authClient
+	b.mu.Unlock()
 
-	loginURL := strings.TrimRight(b.cfg.BookTrackerURL, "/") + "/login.php"
+	_, btURL, btUser, btPass := b.cfg.BookTrackerConfig()
+	if btURL == "" || btUser == "" || btPass == "" {
+		return fmt.Errorf("BookTracker not configured")
+	}
+
+	loginURL := strings.TrimRight(btURL, "/") + "/login.php"
 	form := url.Values{
-		"login_username": {b.cfg.BookTrackerUser},
-		"login_password": {b.cfg.BookTrackerPass},
+		"login_username": {btUser},
+		"login_password": {btPass},
 		"autologin":      {"1"},
 		"login":          {"1"},
 	}
 
-	resp, err := b.authClient.PostForm(loginURL, form)
+	req, err := http.NewRequestWithContext(ctx, "POST", loginURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return fmt.Errorf("BookTracker login request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", b.cfg.UserAgent)
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("BookTracker login request: %w", err)
 	}
@@ -110,24 +174,20 @@ func (b *BookTracker) login() error {
 	// *_sid cookies for anonymous visitors too, so we require one of the
 	// persistent-login cookies that only appear after a real login.
 	// Known names: phpbb2mysql_data, phpbb3_data, bb_data, bb_t (autologin token).
-	parsedURL, _ := url.Parse(b.cfg.BookTrackerURL)
-	cookies := b.authClient.Jar.Cookies(parsedURL)
-	hasSession := false
-	for _, c := range cookies {
-		n := strings.ToLower(c.Name)
-		if strings.Contains(n, "_data") || strings.Contains(n, "bb_t") ||
-			strings.HasSuffix(n, "_u") || strings.HasSuffix(n, "_k") {
-			if c.Value != "" && c.Value != "0" && c.Value != "a%3A0%3A%7B%7D" {
-				hasSession = true
-				break
-			}
-		}
+	parsedURL, _ := url.Parse(btURL)
+	hasSession := HasBookTrackerSessionCookie(client.Jar.Cookies(parsedURL))
+	if !hasSession && resp.Request != nil && resp.Request.URL != nil {
+		hasSession = HasBookTrackerSessionCookie(client.Jar.Cookies(resp.Request.URL))
 	}
-
 	if !hasSession {
 		return fmt.Errorf("BookTracker login failed: no authenticated session cookie received (check credentials)")
 	}
 
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.authGen != gen {
+		return fmt.Errorf("BookTracker credentials changed during login")
+	}
 	b.loggedIn = true
 	b.loginTime = time.Now()
 	slog.Debug("BookTracker login successful")
@@ -135,15 +195,15 @@ func (b *BookTracker) login() error {
 }
 
 // reauth clears session state and re-authenticates.
-func (b *BookTracker) reauth() error {
+func (b *BookTracker) reauth(ctx context.Context) error {
 	b.mu.Lock()
 	b.loggedIn = false
 	b.mu.Unlock()
-	return b.login()
+	return b.login(ctx)
 }
 
 func (b *BookTracker) Search(ctx context.Context, query string) ([]models.SearchResult, error) {
-	if err := b.login(); err != nil {
+	if err := b.login(ctx); err != nil {
 		return nil, fmt.Errorf("BookTracker login: %w", err)
 	}
 
@@ -152,7 +212,7 @@ func (b *BookTracker) Search(ctx context.Context, query string) ([]models.Search
 		// On auth failure, try re-auth once.
 		if strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "403") {
 			slog.Warn("BookTracker search got auth error, re-authenticating", "error", err)
-			if reErr := b.reauth(); reErr != nil {
+			if reErr := b.reauth(ctx); reErr != nil {
 				return nil, fmt.Errorf("BookTracker re-auth: %w", reErr)
 			}
 			return b.doSearch(ctx, query)
@@ -163,7 +223,8 @@ func (b *BookTracker) Search(ctx context.Context, query string) ([]models.Search
 }
 
 func (b *BookTracker) doSearch(ctx context.Context, query string) ([]models.SearchResult, error) {
-	baseURL := strings.TrimRight(b.cfg.BookTrackerURL, "/")
+	_, btURL, _, _ := b.cfg.BookTrackerConfig()
+	baseURL := strings.TrimRight(btURL, "/")
 	searchURL := fmt.Sprintf("%s/search.php?search_forum=%s&search_keywords=%s&show_results=topics",
 		baseURL, b.forumIDForTab(), url.QueryEscape(query))
 
@@ -173,7 +234,7 @@ func (b *BookTracker) doSearch(ctx context.Context, query string) ([]models.Sear
 	}
 	req.Header.Set("User-Agent", b.cfg.UserAgent)
 
-	resp, err := b.authClient.Do(req)
+	resp, err := b.getAuthClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("BookTracker search request: %w", err)
 	}

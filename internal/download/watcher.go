@@ -100,13 +100,14 @@ func (w *Watcher) poll() {
 }
 
 func (w *Watcher) checkCompleted(tc TorrentClient) {
+	_, qbCat, _, abCat, _, mangaCat := w.cfg.QBPaths()
 	categories := []struct {
 		name      string
 		mediaType string
 	}{
-		{w.cfg.QBCategory, "ebook"},
-		{w.cfg.QBAudiobookCategory, "audiobook"},
-		{w.cfg.QBMangaCategory, "manga"},
+		{qbCat, "ebook"},
+		{abCat, "audiobook"},
+		{mangaCat, "manga"},
 	}
 
 	for _, cat := range categories {
@@ -392,6 +393,9 @@ func (w *Watcher) incomingDirForMedia(mediaType string) string {
 	case "ebook":
 		return w.cfg.IncomingDir
 	case "audiobook":
+		if w.cfg.AudiobookIncomingDir != "" {
+			return w.cfg.AudiobookIncomingDir
+		}
 		if w.cfg.QBAudiobookSavePath != "" {
 			return w.cfg.QBAudiobookSavePath
 		}
@@ -407,13 +411,14 @@ func (w *Watcher) incomingDirForMedia(mediaType string) string {
 }
 
 func (w *Watcher) remoteSavePathForMedia(mediaType string) string {
+	qbSave, _, abSave, _, mangaSave, _ := w.cfg.QBPaths()
 	switch mediaType {
 	case "audiobook":
-		return w.cfg.QBAudiobookSavePath
+		return abSave
 	case "manga":
-		return w.cfg.QBMangaSavePath
+		return mangaSave
 	default:
-		return w.cfg.QBSavePath
+		return qbSave
 	}
 }
 
@@ -481,7 +486,7 @@ func (w *Watcher) organizerFor(source string) *organize.Organizer {
 // whether all of them now live in the library under a path of their own, i.e.
 // whether the download folder still holds the only copy of anything.
 func (w *Watcher) importEbook(t TorrentInfo, savePath, source string) (bool, error) {
-	bookFiles := findFilesByExt(savePath, []string{".epub", ".mobi", ".pdf", ".azw3"})
+	bookFiles := findFilesByExt(savePath, []string{".epub", ".mobi", ".pdf", ".azw3", ".fb2", ".fb2.zip"})
 	if len(bookFiles) == 0 {
 		return false, fmt.Errorf("%w: no ebook files found at %s", errTorrentContentPending, savePath)
 	}

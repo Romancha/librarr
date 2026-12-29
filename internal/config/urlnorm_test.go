@@ -119,7 +119,9 @@ func TestLoad_NormalizesSettingsFileURLs(t *testing.T) {
 	  "kavita_public_url": "kavita.example.com",
 	  "komga_url": "komga:25600",
 	  "calibre_url": "calibre-web:8083",
-	  "flibusta_url": "flibusta.is"
+	  "flibusta_url": "flibusta.is",
+	  "zlibrary_url": "z-lib.example",
+	  "booktracker_url": "booktracker.org"
 	}`
 	if err := os.WriteFile(settingsPath, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -141,16 +143,71 @@ func TestLoad_NormalizesSettingsFileURLs(t *testing.T) {
 		"komga_url":         cfg.KomgaURL,
 		"calibre_url":       cfg.CalibreURL,
 		"flibusta_url":      cfg.FlibustaURL,
+		"zlibrary_url":      cfg.ZLibraryURL,
+		"booktracker_url":   cfg.BookTrackerURL,
 	}
 
+	externalKeys := map[string]bool{
+		"flibusta_url":    true,
+		"zlibrary_url":    true,
+		"booktracker_url": true,
+	}
 	for _, key := range BaseURLSettingKeys {
 		value, ok := got[key]
 		if !ok {
 			t.Fatalf("BaseURLSettingKeys contains %q but this test does not assert on it — "+
 				"add the matching Config field so the list can't drift", key)
 		}
-		if !strings.HasPrefix(value, "http://") {
-			t.Errorf("%s = %q, want an http:// prefix", key, value)
+		wantPrefix := "http://"
+		if externalKeys[key] {
+			wantPrefix = "https://"
+		}
+		if !strings.HasPrefix(value, wantPrefix) {
+			t.Errorf("%s = %q, want a %s prefix", key, value, wantPrefix)
+		}
+	}
+}
+
+func TestNormalizeExternalBaseURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"booktracker.org", "https://booktracker.org"},
+		{"booktracker.org/", "https://booktracker.org"},
+		{"http://booktracker.org", "http://booktracker.org"},
+		{"https://z-lib.fm/", "https://z-lib.fm"},
+		{"127.0.0.1:8080", "http://127.0.0.1:8080"},
+		{"localhost:8080/", "http://localhost:8080"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeExternalBaseURL(tc.in); got != tc.want {
+			t.Errorf("NormalizeExternalBaseURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestNormalizeFlibustaBaseURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"/opds", ""},
+		{"http:///opds", ""},
+		{"https://flibusta.is", "https://flibusta.is"},
+		{"https://flibusta.is/", "https://flibusta.is"},
+		{"https://flibusta.is/opds", "https://flibusta.is"},
+		{"https://flibusta.is/opds/", "https://flibusta.is"},
+		{"https://flibusta.is/OPDS///", "https://flibusta.is"},
+		{"https://flibusta.is/opds/opds/", "https://flibusta.is"},
+		{"flibusta.is/opds", "https://flibusta.is"},
+		{"127.0.0.1:8080/opds", "http://127.0.0.1:8080"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeFlibustaBaseURL(tc.in); got != tc.want {
+			t.Errorf("NormalizeFlibustaBaseURL(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

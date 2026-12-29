@@ -28,8 +28,7 @@ func NewAnnasManga(cfg *config.Config, client *http.Client) *AnnasManga {
 func (a *AnnasManga) Name() string  { return "annas_manga" }
 func (a *AnnasManga) Label() string { return "Anna's Archive (Manga)" }
 func (a *AnnasManga) Enabled() bool {
-	domain, _ := a.cfg.AnnasConfig()
-	return domain != ""
+	return a.cfg.HasAnnasArchive()
 }
 func (a *AnnasManga) SearchTab() string    { return "manga" }
 func (a *AnnasManga) DownloadType() string { return "direct" }

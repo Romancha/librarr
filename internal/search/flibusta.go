@@ -59,7 +59,7 @@ var formatPriority = map[string]int{
 
 func (f *Flibusta) Search(ctx context.Context, query string) ([]models.SearchResult, error) {
 	_, flibustaURL := f.cfg.FlibustaConfig()
-	baseURL := strings.TrimRight(flibustaURL, "/")
+	baseURL := config.NormalizeFlibustaBaseURL(flibustaURL)
 	searchURL := fmt.Sprintf("%s/opds/search?searchType=books&searchTerm=%s",
 		baseURL, url.QueryEscape(query))
 
@@ -205,7 +205,7 @@ func (f *Flibusta) resolveURL(href string) string {
 		return href
 	}
 	_, flibustaURL := f.cfg.FlibustaConfig()
-	baseURL := strings.TrimRight(flibustaURL, "/")
+	baseURL := config.NormalizeFlibustaBaseURL(flibustaURL)
 	return baseURL + href
 }
 

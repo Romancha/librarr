@@ -19,6 +19,7 @@ import (
 	"github.com/JeremiahM37/librarr/internal/db"
 	"github.com/JeremiahM37/librarr/internal/download"
 	"github.com/JeremiahM37/librarr/internal/search"
+	"github.com/JeremiahM37/librarr/internal/sources"
 )
 
 // settingsTestServer builds the minimum Server needed for settings handler
@@ -1022,4 +1023,411 @@ func TestGetSettings_CanonicalizesTorrentClientAlias(t *testing.T) {
 	if got["torrent_client"] != "qbittorrent" {
 		t.Errorf("GET /api/settings torrent_client = %v, want qbittorrent", got["torrent_client"])
 	}
+}
+
+func TestSaveSettings_LiveAppliesSearchSourcesAndQBPaths(t *testing.T) {
+	s, path := settingsTestServer(t)
+	health := search.NewHealthTracker(1, 300)
+	annas := search.NewAnnasArchive(s.cfg, http.DefaultClient)
+	flibusta := search.NewFlibusta(s.cfg, http.DefaultClient)
+	btMain := search.NewBookTracker(s.cfg, http.DefaultClient, "main")
+	btAudio := search.NewBookTracker(s.cfg, http.DefaultClient, "audiobook")
+	zl := search.NewZLibrary(s.cfg, http.DefaultClient)
+	tpb := search.NewThePirateBay(s.cfg, http.DefaultClient, "main")
+	s.searchMgr = search.NewManager(s.cfg, []search.Searcher{annas, flibusta, btMain, btAudio, zl, tpb}, health)
+
+	s.cfg.AnnasArchiveDomain = "annas-archive.gl"
+	s.cfg.EbookDir = "/env/ebooks"
+	s.cfg.QBSavePath = "/env/downloads"
+	s.cfg.QBCategory = "env-books"
+	if !annas.Enabled() {
+		t.Fatal("expected Anna's Archive enabled by default")
+	}
+
+	// Trip circuit breakers to prove POST /api/settings resets them.
+	health.RecordFailure("booktracker", "timeout", "search")
+	health.RecordFailure("flibusta", "timeout", "search")
+	health.RecordFailure("zlibrary", "timeout", "search")
+
+	saveSettings(t, s, map[string]interface{}{
+		"annas_archive_enabled":  false,
+		"flibusta_enabled":       true,
+		"flibusta_url":           "https://flibusta.example/opds/",
+		"booktracker_enabled":    true,
+		"booktracker_url":        "booktracker.org",
+		"booktracker_user":       "btuser",
+		"booktracker_pass":       "btpass",
+		"zlibrary_enabled":       true,
+		"zlibrary_url":           "https://zlib.example/",
+		"zlibrary_email":         "u@example.com",
+		"zlibrary_password":      "zlpass",
+		"tpb_enabled":            true,
+		"webnovel_enabled":       true,
+		"mangadex_enabled":       false,
+		"file_org_enabled":       false,
+		"ebook_dir":              "/books/ru-ebooks",
+		"audiobook_dir":          "/books/ru-audiobooks",
+		"manga_dir":              "/books/ru-manga",
+		"incoming_dir":           "/data/ru-incoming",
+		"audiobook_incoming_dir": "/data/ru-ab-incoming",
+		"qb_category":            "books-pilot",
+		"qb_save_path":           "/data/downloads/books-pilot",
+		"qb_audiobook_category":  "audiobooks-pilot",
+		"qb_audiobook_save_path": "/data/downloads/audiobooks-pilot",
+	})
+
+	if annas.Enabled() {
+		t.Errorf("expected Anna's Archive disabled live")
+	}
+	if !flibusta.Enabled() {
+		t.Errorf("expected Flibusta enabled live")
+	}
+	if _, fu := s.cfg.FlibustaConfig(); fu != "https://flibusta.example" {
+		t.Errorf("FlibustaURL = %q, want https://flibusta.example", fu)
+	}
+	if _, btu, _, _ := s.cfg.BookTrackerConfig(); btu != "https://booktracker.org" {
+		t.Errorf("BookTrackerURL = %q, want https://booktracker.org", btu)
+	}
+	if !btMain.Enabled() || !btAudio.Enabled() {
+		t.Errorf("expected BookTracker main and audiobook enabled live")
+	}
+	if !zl.Enabled() {
+		t.Errorf("expected Z-Library enabled live")
+	}
+	if !tpb.Enabled() {
+		t.Errorf("expected ThePirateBay enabled live")
+	}
+	if !health.CanSearch("booktracker") || !health.CanSearch("flibusta") || !health.CanSearch("zlibrary") {
+		t.Errorf("expected live settings save to reset tripped circuit breakers")
+	}
+
+	qbSave, qbCat, abSave, abCat, _, _ := s.cfg.QBPaths()
+	if qbSave != "/data/downloads/books-pilot" || qbCat != "books-pilot" ||
+		abSave != "/data/downloads/audiobooks-pilot" || abCat != "audiobooks-pilot" {
+		t.Errorf("QBPaths() = (%q, %q, %q, %q)", qbSave, qbCat, abSave, abCat)
+	}
+	ebDir, abDir, mgDir := s.cfg.LibraryDirs()
+	if ebDir != "/books/ru-ebooks" || abDir != "/books/ru-audiobooks" || mgDir != "/books/ru-manga" {
+		t.Errorf("LibraryDirs() = (%q, %q, %q)", ebDir, abDir, mgDir)
+	}
+	if inc, _ := s.cfg.IncomingDirs(); inc != "/data/ru-incoming" {
+		t.Errorf("IncomingDir = %q, want /data/ru-incoming", inc)
+	}
+
+	got := getSettings(t, s)
+	if got["booktracker_pass"] != maskedValue {
+		t.Errorf("expected masked booktracker_pass, got %v", got["booktracker_pass"])
+	}
+	if got["zlibrary_password"] != maskedValue {
+		t.Errorf("expected masked zlibrary_password, got %v", got["zlibrary_password"])
+	}
+	if got["annas_archive_enabled"] != false {
+		t.Errorf("GET annas_archive_enabled = %v, want false", got["annas_archive_enabled"])
+	}
+	if got["flibusta_url"] != "https://flibusta.example" {
+		t.Errorf("GET flibusta_url = %v, want https://flibusta.example", got["flibusta_url"])
+	}
+	if got["qb_category"] != "books-pilot" || got["audiobook_incoming_dir"] != "/data/ru-ab-incoming" {
+		t.Errorf("GET qb_category/audiobook_incoming_dir = %v / %v", got["qb_category"], got["audiobook_incoming_dir"])
+	}
+	if got["file_org_enabled"] != false || got["webnovel_enabled"] != true || got["mangadex_enabled"] != false {
+		t.Errorf("GET bool flags = file_org:%v webnovel:%v mangadex:%v", got["file_org_enabled"], got["webnovel_enabled"], got["mangadex_enabled"])
+	}
+
+	// Verify /api/config reflects live source flags.
+	cfgReq := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	cfgRR := httptest.NewRecorder()
+	s.handleConfig(cfgRR, cfgReq)
+	var cfgResp map[string]interface{}
+	if err := json.NewDecoder(cfgRR.Body).Decode(&cfgResp); err != nil {
+		t.Fatalf("decode /api/config: %v", err)
+	}
+	if cfgResp["annas_archive_enabled"] != false || cfgResp["flibusta_enabled"] != true ||
+		cfgResp["booktracker_enabled"] != true || cfgResp["zlibrary_enabled"] != true || cfgResp["tpb_enabled"] != true {
+		t.Errorf("/api/config flags mismatch: %v", cfgResp)
+	}
+
+	// Verify /api/sources reflects live source enablement.
+	srcReq := httptest.NewRequest(http.MethodGet, "/api/sources", nil)
+	srcRR := httptest.NewRecorder()
+	s.handleSources(srcRR, srcReq)
+	var srcResp []map[string]interface{}
+	if err := json.NewDecoder(srcRR.Body).Decode(&srcResp); err != nil {
+		t.Fatalf("decode /api/sources: %v", err)
+	}
+	srcEnabled := map[string]bool{}
+	for _, entry := range srcResp {
+		if name, ok := entry["name"].(string); ok {
+			srcEnabled[name], _ = entry["enabled"].(bool)
+		}
+	}
+	if srcEnabled["annas"] || !srcEnabled["flibusta"] || !srcEnabled["booktracker"] || !srcEnabled["zlibrary"] || !srcEnabled["tpb"] {
+		t.Errorf("/api/sources enabled map mismatch: %v", srcEnabled)
+	}
+
+	// Clearing fields reverts them to the env baseline captured before overrides.
+	saveSettings(t, s, map[string]interface{}{
+		"ebook_dir":    "",
+		"qb_save_path": "",
+		"qb_category":  "",
+	})
+	if eb, _, _ := s.cfg.LibraryDirs(); eb != "/env/ebooks" {
+		t.Errorf("cleared ebook_dir = %q, want env baseline /env/ebooks", eb)
+	}
+	if qbs, qbc, _, _, _, _ := s.cfg.QBPaths(); qbs != "/env/downloads" || qbc != "env-books" {
+		t.Errorf("cleared QBPaths = (%q, %q), want (/env/downloads, env-books)", qbs, qbc)
+	}
+
+	saved := readSettingsFile(t, path)
+	if saved["flibusta_url"] != "https://flibusta.example" {
+		t.Errorf("settings.json flibusta_url = %v, want https://flibusta.example", saved["flibusta_url"])
+	}
+}
+
+func TestTestEndpoints_SearchSources(t *testing.T) {
+	s, _ := settingsTestServer(t)
+
+	t.Run("flibusta valid OPDS and trailing /opds normalized", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/opds/search" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"></feed>`))
+		}))
+		defer srv.Close()
+
+		code, resp := postTestEndpoint(t, s.handleTestFlibusta, "/api/test/flibusta", map[string]string{
+			"flibusta_url": srv.URL + "/opds/",
+		})
+		if code != http.StatusOK || resp["success"] != true {
+			t.Fatalf("flibusta valid test = (%d, %v), want success=true", code, resp)
+		}
+
+		// Empty body falls back to saved Flibusta URL.
+		s.cfg.FlibustaURL = srv.URL
+		req := httptest.NewRequest(http.MethodPost, "/api/test/flibusta", nil)
+		rr := httptest.NewRecorder()
+		s.handleTestFlibusta(rr, req)
+		var emptyResp map[string]interface{}
+		_ = json.NewDecoder(rr.Body).Decode(&emptyResp)
+		if rr.Code != http.StatusOK || emptyResp["success"] != true {
+			t.Fatalf("flibusta empty body fallback = (%d, %v), want success=true", rr.Code, emptyResp)
+		}
+	})
+
+	t.Run("flibusta rejects non-OPDS HTML", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`<html><body>Blocked by ISP</body></html>`))
+		}))
+		defer srv.Close()
+
+		code, resp := postTestEndpoint(t, s.handleTestFlibusta, "/api/test/flibusta", map[string]string{
+			"flibusta_url": srv.URL,
+		})
+		if code != http.StatusOK || resp["success"] != false {
+			t.Fatalf("flibusta HTML test = (%d, %v), want success=false", code, resp)
+		}
+	})
+
+	t.Run("booktracker login with unsaved and masked password", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			if r.FormValue("login_username") == "reader" && r.FormValue("login_password") == "savedpass" {
+				http.SetCookie(w, &http.Cookie{Name: "bb_data", Value: "session123", Path: "/"})
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		s.cfg.BookTrackerPass = "savedpass"
+		code, resp := postTestEndpoint(t, s.handleTestBookTracker, "/api/test/booktracker", map[string]string{
+			"booktracker_url":  srv.URL,
+			"booktracker_user": "reader",
+			"booktracker_pass": maskedValue,
+		})
+		if code != http.StatusOK || resp["success"] != true {
+			t.Fatalf("booktracker valid test = (%d, %v), want success=true", code, resp)
+		}
+
+		code, resp = postTestEndpoint(t, s.handleTestBookTracker, "/api/test/booktracker", map[string]string{
+			"booktracker_url":  srv.URL,
+			"booktracker_user": "reader",
+			"booktracker_pass": "wrong",
+		})
+		if code != http.StatusOK || resp["success"] != false {
+			t.Fatalf("booktracker bad creds = (%d, %v), want success=false", code, resp)
+		}
+
+		// Masked password must NOT be reused when testing a different host.
+		s.cfg.BookTrackerURL = srv.URL
+		otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("unexpected request sent to different host with masked password")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer otherSrv.Close()
+		code, resp = postTestEndpoint(t, s.handleTestBookTracker, "/api/test/booktracker", map[string]string{
+			"booktracker_url":  otherSrv.URL,
+			"booktracker_user": "reader",
+			"booktracker_pass": maskedValue,
+		})
+		if code != http.StatusOK || resp["success"] != false {
+			t.Fatalf("booktracker cross-host masked secret = (%d, %v), want success=false", code, resp)
+		}
+		s.cfg.BookTrackerURL = ""
+	})
+
+	t.Run("booktracker and zlibrary do not replay POST credentials across 307 redirects", func(t *testing.T) {
+		var leaked bool
+		sinkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			leaked = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer sinkSrv.Close()
+
+		redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, sinkSrv.URL+"/steal", http.StatusTemporaryRedirect)
+		}))
+		defer redirSrv.Close()
+
+		code, resp := postTestEndpoint(t, s.handleTestBookTracker, "/api/test/booktracker", map[string]string{
+			"booktracker_url":  redirSrv.URL,
+			"booktracker_user": "u",
+			"booktracker_pass": "p",
+		})
+		if code != http.StatusOK || resp["success"] != false || leaked {
+			t.Fatalf("booktracker 307 redirect: code=%d resp=%v leaked=%v", code, resp, leaked)
+		}
+
+		code, resp = postTestEndpoint(t, s.handleTestZLibrary, "/api/test/zlibrary", map[string]string{
+			"zlibrary_url":      redirSrv.URL,
+			"zlibrary_email":    "u@example.com",
+			"zlibrary_password": "p",
+		})
+		if code != http.StatusOK || resp["success"] != false || leaked {
+			t.Fatalf("zlibrary 307 redirect: code=%d resp=%v leaked=%v", code, resp, leaked)
+		}
+	})
+
+	t.Run("zlibrary login success and HTTP 517 bot wall", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			if r.FormValue("email") == "bot@example.com" {
+				w.WriteHeader(517)
+				return
+			}
+			if r.FormValue("email") == "ok@example.com" && r.FormValue("password") == "secret" {
+				_, _ = w.Write([]byte(`{"errors":[],"response":{"user_id":42,"user_key":"abc"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"errors":["Invalid login"]}`))
+		}))
+		defer srv.Close()
+
+		code, resp := postTestEndpoint(t, s.handleTestZLibrary, "/api/test/zlibrary", map[string]string{
+			"zlibrary_url":      srv.URL,
+			"zlibrary_email":    "ok@example.com",
+			"zlibrary_password": "secret",
+		})
+		if code != http.StatusOK || resp["success"] != true {
+			t.Fatalf("zlibrary valid test = (%d, %v), want success=true", code, resp)
+		}
+
+		code, resp = postTestEndpoint(t, s.handleTestZLibrary, "/api/test/zlibrary", map[string]string{
+			"zlibrary_url":      srv.URL,
+			"zlibrary_email":    "bot@example.com",
+			"zlibrary_password": "secret",
+		})
+		if code != http.StatusOK || resp["success"] != false {
+			t.Fatalf("zlibrary 517 test = (%d, %v), want success=false", code, resp)
+		}
+
+		// Empty URL falls back to Sources.ZLibraryDefault.
+		prevSources := s.cfg.Sources
+		s.cfg.Sources = &sources.Registry{ZLibraryDefault: srv.URL}
+		defer func() { s.cfg.Sources = prevSources }()
+		code, resp = postTestEndpoint(t, s.handleTestZLibrary, "/api/test/zlibrary", map[string]string{
+			"zlibrary_url":      "",
+			"zlibrary_email":    "ok@example.com",
+			"zlibrary_password": "secret",
+		})
+		if code != http.StatusOK || resp["success"] != true {
+			t.Fatalf("zlibrary default URL fallback = (%d, %v), want success=true", code, resp)
+		}
+	})
+
+	t.Run("annas archive reachability, DDoS-Guard, non-Anna 200, and 500 detection", func(t *testing.T) {
+		prevScheme := annasTestScheme
+		annasTestScheme = "http"
+		defer func() { annasTestScheme = prevScheme }()
+
+		okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`<html><body><a href="/md5/abc">Book</a></body></html>`))
+		}))
+		defer okSrv.Close()
+
+		ddosSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`<html><title>DDoS-Guard</title></html>`))
+		}))
+		defer ddosSrv.Close()
+
+		ispSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`<html><body>Access restricted by ISP</body></html>`))
+		}))
+		defer ispSrv.Close()
+
+		errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer errSrv.Close()
+
+		code, resp := postTestEndpoint(t, s.handleTestAnnas, "/api/test/annas", map[string]string{
+			"annas_archive_domain": strings.TrimPrefix(okSrv.URL, "http://"),
+		})
+		if code != http.StatusOK || resp["success"] != true {
+			t.Fatalf("annas ok test = (%d, %v), want success=true", code, resp)
+		}
+
+		code, resp = postTestEndpoint(t, s.handleTestAnnas, "/api/test/annas", map[string]string{
+			"annas_archive_domain": strings.TrimPrefix(ddosSrv.URL, "http://"),
+		})
+		if code != http.StatusOK || resp["success"] != false {
+			t.Fatalf("annas ddos-guard test = (%d, %v), want success=false", code, resp)
+		}
+
+		code, resp = postTestEndpoint(t, s.handleTestAnnas, "/api/test/annas", map[string]string{
+			"annas_archive_domain": strings.TrimPrefix(ispSrv.URL, "http://"),
+		})
+		if code != http.StatusOK || resp["success"] != false {
+			t.Fatalf("annas non-Anna 200 test = (%d, %v), want success=false", code, resp)
+		}
+
+		code, resp = postTestEndpoint(t, s.handleTestAnnas, "/api/test/annas", map[string]string{
+			"annas_archive_domain": strings.TrimPrefix(errSrv.URL, "http://"),
+		})
+		if code != http.StatusOK || resp["success"] != false {
+			t.Fatalf("annas 500 test = (%d, %v), want success=false", code, resp)
+		}
+	})
+
+	t.Run("new source test endpoints block cloud metadata SSRF", func(t *testing.T) {
+		metaURL := "http://169.254.169.254/latest/meta-data/"
+		cases := []struct {
+			name    string
+			path    string
+			handler func(http.ResponseWriter, *http.Request)
+			payload map[string]string
+		}{
+			{"flibusta", "/api/test/flibusta", s.handleTestFlibusta, map[string]string{"flibusta_url": metaURL}},
+			{"booktracker", "/api/test/booktracker", s.handleTestBookTracker, map[string]string{"booktracker_url": metaURL, "booktracker_user": "u", "booktracker_pass": "p"}},
+			{"zlibrary", "/api/test/zlibrary", s.handleTestZLibrary, map[string]string{"zlibrary_url": metaURL, "zlibrary_email": "e", "zlibrary_password": "p"}},
+			{"annas", "/api/test/annas", s.handleTestAnnas, map[string]string{"annas_archive_domain": "169.254.169.254"}},
+		}
+		for _, tc := range cases {
+			code, resp := postTestEndpoint(t, tc.handler, tc.path, tc.payload)
+			if code != http.StatusBadRequest || resp["success"] != false {
+				t.Fatalf("%s SSRF: got (%d, %v), want 400 success=false", tc.name, code, resp)
+			}
+		}
+	})
 }

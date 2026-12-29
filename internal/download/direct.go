@@ -1,6 +1,7 @@
 package download
 
 import (
+	"archive/zip"
 	"context"
 	"crypto/sha1"
 	"encoding/json"
@@ -443,7 +444,7 @@ func (d *DirectDownloader) downloadFileAttempt(client *http.Client, fileURL, tit
 		// Look for a GET link on the page.
 		getLink := regexp.MustCompile(`href="(https?://[^"]+)"[^>]*>GET</a>`).FindStringSubmatch(bodyStr)
 		if len(getLink) < 2 {
-			fileLink := regexp.MustCompile(`href="(https?://[^"]*\.(epub|pdf|mobi)[^"]*)"`).FindStringSubmatch(bodyStr)
+			fileLink := regexp.MustCompile(`href="(https?://[^"]*\.(epub|pdf|mobi|fb2)[^"]*)"`).FindStringSubmatch(bodyStr)
 			if len(fileLink) < 2 {
 				if dlLink := zlibraryparse.FindDownloadLinkInHTML(fileURL, body); dlLink != "" {
 					return d.downloadFileAttempt(client, dlLink, title, progressFn, true, userAgent, depth+1)
@@ -462,10 +463,17 @@ func (d *DirectDownloader) downloadFileAttempt(client *http.Client, fileURL, tit
 		return "", 0, fmt.Errorf("create incoming dir: %w", err)
 	}
 
-	// Initial extension from Content-Type (may be corrected after inspecting bytes).
+	// Initial extension from Content-Type or URL (may be corrected after inspecting bytes).
 	ext := ".epub"
-	if strings.Contains(contentType, "pdf") {
+	lowerCT := strings.ToLower(contentType)
+	lowerURL := strings.ToLower(fileURL)
+	switch {
+	case strings.Contains(lowerCT, "pdf"):
 		ext = ".pdf"
+	case strings.Contains(lowerCT, "fb2+zip") || strings.Contains(lowerCT, "fb2.zip") || strings.HasSuffix(lowerURL, ".fb2.zip"):
+		ext = ".fb2.zip"
+	case strings.Contains(lowerCT, "fb2") || strings.HasSuffix(lowerURL, "/fb2") || strings.HasSuffix(lowerURL, ".fb2"):
+		ext = ".fb2"
 	}
 
 	filePath := filepath.Join(incomingDir, safeTitle+ext)
@@ -531,19 +539,28 @@ func (d *DirectDownloader) zlibraryClient() (*http.Client, error) {
 	return client, nil
 }
 
-func (d *DirectDownloader) zlibraryBase() string {
-	if d.cfg.ZLibraryURL != "" {
-		return strings.TrimRight(d.cfg.ZLibraryURL, "/")
+func (d *DirectDownloader) resolveZLibraryBase(zlURL string) string {
+	if zlURL != "" {
+		return strings.TrimRight(zlURL, "/")
 	}
-	return strings.TrimRight(d.cfg.Sources.ZLibraryDefault, "/")
+	if d.cfg.Sources != nil {
+		return strings.TrimRight(d.cfg.Sources.ZLibraryDefault, "/")
+	}
+	return ""
+}
+
+func (d *DirectDownloader) zlibraryBase() string {
+	_, zlURL, _, _ := d.cfg.ZLibraryConfig()
+	return d.resolveZLibraryBase(zlURL)
 }
 
 func (d *DirectDownloader) zlibraryLogin(client *http.Client) error {
-	baseURL := d.zlibraryBase()
+	_, zlURL, zlEmail, zlPassword := d.cfg.ZLibraryConfig()
+	baseURL := d.resolveZLibraryBase(zlURL)
 	form := url.Values{}
 	form.Set("isModal", "true")
-	form.Set("email", d.cfg.ZLibraryEmail)
-	form.Set("password", d.cfg.ZLibraryPassword)
+	form.Set("email", zlEmail)
+	form.Set("password", zlPassword)
 	form.Set("site_mode", "books")
 	form.Set("action", "login")
 	form.Set("redirectUrl", baseURL+"/")
@@ -775,7 +792,7 @@ func detectFileExtension(path string) (string, error) {
 	}
 	defer f.Close()
 
-	var header [8]byte
+	var header [512]byte
 	n, err := f.Read(header[:])
 	if err != nil && err != io.EOF {
 		return "", err
@@ -786,16 +803,39 @@ func detectFileExtension(path string) (string, error) {
 
 	// Magic byte signatures
 	switch {
-	case string(header[:5]) == "%PDF-":
+	case n >= 5 && string(header[:5]) == "%PDF-":
 		return ".pdf", nil
 	case header[0] == 0x50 && header[1] == 0x4B && (header[2] == 0x03 || header[2] == 0x05):
-		// ZIP container — could be EPUB, CBZ, or plain ZIP. For ebook downloads,
-		// EPUB is overwhelmingly the most common format, so we assume it.
+		// ZIP container — inspect entries to distinguish .fb2.zip from .epub.
+		// Synthetic/minimal ZIP fixtures in tests fall back to .epub.
+		if zr, err := zip.OpenReader(path); err == nil {
+			hasEPUB := false
+			hasFB2 := false
+			for _, entry := range zr.File {
+				lowerName := strings.ToLower(entry.Name)
+				if lowerName == "mimetype" || lowerName == "meta-inf/container.xml" {
+					hasEPUB = true
+					break
+				}
+				if strings.HasSuffix(lowerName, ".fb2") {
+					hasFB2 = true
+				}
+			}
+			zr.Close()
+			if !hasEPUB && hasFB2 {
+				return ".fb2.zip", nil
+			}
+		}
 		return ".epub", nil
 	case header[0] == 0x52 && header[1] == 0x61 && header[2] == 0x72 && header[3] == 0x21:
 		return ".cbr", nil // RAR, likely CBR in ebook context
 	case string(header[:4]) == "BOOK" || (header[0] == 0xEB && header[2] == 0x48):
 		return ".mobi", nil
+	}
+
+	lowerHead := strings.ToLower(string(header[:n]))
+	if strings.Contains(lowerHead, "<fictionbook") || strings.Contains(lowerHead, "gribuser.ru/xml/fictionbook") {
+		return ".fb2", nil
 	}
 	return "", nil
 }
@@ -944,13 +984,14 @@ func significantTitleWords(title string) map[string]bool {
 	return words
 }
 
-var unsafeCharsRe = regexp.MustCompile(`[^\w\s-]`)
+var unsafeCharsRe = regexp.MustCompile(`[^\p{L}\p{N}\s_-]`)
 
 func sanitizeFilename(name string, maxLen int) string {
 	name = unsafeCharsRe.ReplaceAllString(name, "")
 	name = strings.TrimSpace(name)
-	if len(name) > maxLen {
-		name = name[:maxLen]
+	runes := []rune(name)
+	if maxLen > 0 && len(runes) > maxLen {
+		name = strings.TrimSpace(string(runes[:maxLen]))
 	}
 	if name == "" {
 		name = "book"

@@ -205,13 +205,30 @@ export const fr: Record<TranslationKey, Message> = {
   import_move_warning:
     "Choisissez « Lien physique » ci-dessus, ou réactivez le réglage ci-dessous.",
   remove_torrents: "Supprimer les torrents après l'importation",
+  file_org_enabled:
+    "Organiser les fichiers importés dans les dossiers de la bibliothèque",
+  s_library_paths: "Chemins de bibliothèque et téléchargements",
+  field_ebook_dir: "Dossier des ebooks",
+  field_audiobook_dir: "Dossier des livres audio",
+  field_manga_dir: "Dossier des mangas",
+  field_incoming_dir: "Dossier des téléchargements entrants",
+  field_audiobook_incoming_dir:
+    "Dossier entrant des livres audio (facultatif)",
+  clear_field_hint:
+    "Effacer un champ le rétablit à sa valeur d'environnement ou par défaut.",
+  shared_toggle_hint:
+    "Interrupteur partagé entre tous les onglets ThePirateBay",
   s_integrations: "Intégrations",
   field_url: "URL",
   field_domain: "Domaine",
+  field_email: "Adresse e-mail",
   field_secret_key: "Clé secrète",
   field_api_key: "Clé API",
   field_api_token: "Jeton d'API",
   field_category: "Catégorie",
+  field_save_path: "Chemin d'enregistrement",
+  field_audiobook_category: "Catégorie des livres audio",
+  field_audiobook_save_path: "Chemin des livres audio",
   field_directory: "Dossier",
   field_library_path: "Chemin de la bibliothèque",
   field_ebook_library_id: "ID de la bibliothèque d'ebooks",

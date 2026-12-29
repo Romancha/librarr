@@ -19,73 +19,122 @@ interface Source {
   search_tab?: string;
   download_type?: string;
 }
+interface IntegrationDef {
+  name: string;
+  label: string;
+  enabledKey?: string;
+  canTest: boolean;
+  fields: readonly (readonly [string, TranslationKey])[];
+}
 // Each field is a setting and the key of its label.
-const integrations = [
-  [
-    "annas",
-    "Anna’s Archive",
-    [
+const integrations: readonly IntegrationDef[] = [
+  {
+    name: "annas",
+    label: "Anna’s Archive",
+    enabledKey: "annas_archive_enabled",
+    canTest: true,
+    fields: [
       ["annas_archive_domain", "field_domain"],
       ["annas_archive_secret_key", "field_secret_key"],
     ],
-  ],
-  [
-    "prowlarr",
-    "Prowlarr",
-    [
+  },
+  {
+    name: "flibusta",
+    label: "Flibusta",
+    enabledKey: "flibusta_enabled",
+    canTest: true,
+    fields: [["flibusta_url", "field_url"]],
+  },
+  {
+    name: "booktracker",
+    label: "BookTracker",
+    enabledKey: "booktracker_enabled",
+    canTest: true,
+    fields: [
+      ["booktracker_url", "field_url"],
+      ["booktracker_user", "label_username"],
+      ["booktracker_pass", "label_password"],
+    ],
+  },
+  {
+    name: "zlibrary",
+    label: "Z-Library",
+    enabledKey: "zlibrary_enabled",
+    canTest: true,
+    fields: [
+      ["zlibrary_url", "field_url"],
+      ["zlibrary_email", "field_email"],
+      ["zlibrary_password", "label_password"],
+    ],
+  },
+  {
+    name: "prowlarr",
+    label: "Prowlarr",
+    canTest: true,
+    fields: [
       ["prowlarr_url", "field_url"],
       ["prowlarr_api_key", "field_api_key"],
     ],
-  ],
-  [
-    "qbittorrent",
-    "qBittorrent",
-    [
+  },
+  {
+    name: "qbittorrent",
+    label: "qBittorrent",
+    canTest: true,
+    fields: [
       ["qb_url", "field_url"],
       ["qb_user", "label_username"],
       ["qb_pass", "label_password"],
+      ["qb_category", "field_category"],
+      ["qb_save_path", "field_save_path"],
+      ["qb_audiobook_category", "field_audiobook_category"],
+      ["qb_audiobook_save_path", "field_audiobook_save_path"],
     ],
-  ],
-  [
-    "transmission",
-    "Transmission",
-    [
+  },
+  {
+    name: "transmission",
+    label: "Transmission",
+    canTest: true,
+    fields: [
       ["transmission_url", "field_url"],
       ["transmission_user", "label_username"],
       ["transmission_pass", "label_password"],
     ],
-  ],
-  [
-    "sabnzbd",
-    "SABnzbd",
-    [
+  },
+  {
+    name: "sabnzbd",
+    label: "SABnzbd",
+    canTest: true,
+    fields: [
       ["sabnzbd_url", "field_url"],
       ["sabnzbd_api_key", "field_api_key"],
       ["sabnzbd_category", "field_category"],
     ],
-  ],
-  [
-    "rtorrent",
-    "rTorrent",
-    [
+  },
+  {
+    name: "rtorrent",
+    label: "rTorrent",
+    canTest: true,
+    fields: [
       ["rtorrent_url", "field_url"],
       ["rtorrent_user", "label_username"],
       ["rtorrent_pass", "label_password"],
       ["rtorrent_directory", "field_directory"],
     ],
-  ],
-  [
-    "audiobookshelf",
-    "Audiobookshelf",
-    [
+  },
+  {
+    name: "audiobookshelf",
+    label: "Audiobookshelf",
+    canTest: true,
+    fields: [
       ["abs_url", "field_url"],
       ["abs_token", "field_api_token"],
     ],
-  ],
-  [
-    "kavita",
-    "Kavita",
-    [
+  },
+  {
+    name: "kavita",
+    label: "Kavita",
+    canTest: true,
+    fields: [
       ["kavita_url", "field_url"],
       ["kavita_user", "label_username"],
       ["kavita_pass", "label_password"],
@@ -93,25 +142,40 @@ const integrations = [
       ["kavita_ebook_library_id", "field_ebook_library_id"],
       ["kavita_manga_library_id", "field_manga_library_id"],
     ],
-  ],
-  [
-    "komga",
-    "Komga",
-    [
+  },
+  {
+    name: "komga",
+    label: "Komga",
+    canTest: false,
+    fields: [
       ["komga_url", "field_url"],
       ["komga_user", "label_username"],
       ["komga_pass", "label_password"],
     ],
-  ],
-  [
-    "calibre",
-    "Calibre",
-    [
+  },
+  {
+    name: "calibre",
+    label: "Calibre",
+    canTest: false,
+    fields: [
       ["calibre_url", "field_url"],
       ["calibre_library_path", "field_library_path"],
     ],
-  ],
+  },
+];
+const libraryPathFields = [
+  ["ebook_dir", "field_ebook_dir"],
+  ["audiobook_dir", "field_audiobook_dir"],
+  ["manga_dir", "field_manga_dir"],
+  ["incoming_dir", "field_incoming_dir"],
+  ["audiobook_incoming_dir", "field_audiobook_incoming_dir"],
 ] as const;
+const sourceToggleKeys: Record<string, string> = {
+  webnovel: "webnovel_enabled",
+  mangadex: "mangadex_enabled",
+  tpb: "tpb_enabled",
+  tpb_audiobook: "tpb_enabled",
+};
 const torrentClientLabels: Record<string, string> = {
   qbittorrent: "qBittorrent",
   transmission: "Transmission",
@@ -150,12 +214,15 @@ export function GeneralSettings() {
     last_run?: string;
     last_result?: string;
   }>({});
+  const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [tests, setTests] = useState<Record<string, Feedback>>({});
   const [cardStatus, setCardStatus] = useState<Record<string, Feedback>>({});
   const savingRef = useRef(false);
+  const loadGenRef = useRef(0);
+  const serverDataRef = useRef<Settings>({});
   const dirtyKeysRef = useRef<Set<string>>(new Set());
   const cardEditSeqRef = useRef<Record<string, number>>({});
   const testSeqRef = useRef<Record<string, number>>({});
@@ -166,7 +233,10 @@ export function GeneralSettings() {
     delete testAbortRef.current[name];
   }
   async function load() {
+    const gen = ++loadGenRef.current;
     const fresh = await api<Settings>("/api/settings");
+    if (loadGenRef.current !== gen) return;
+    serverDataRef.current = fresh;
     setData((old) => {
       if (dirtyKeysRef.current.size === 0) return fresh;
       const merged: Settings = { ...fresh };
@@ -175,6 +245,7 @@ export function GeneralSettings() {
       }
       return merged;
     });
+    setLoaded(true);
   }
   async function refreshRuntimeViews() {
     await Promise.all([
@@ -232,9 +303,12 @@ export function GeneralSettings() {
     reload = false,
     card?: string,
   ) {
-    if (savingRef.current) return;
+    if (savingRef.current || !loaded) return;
     savingRef.current = true;
+    loadGenRef.current += 1;
     const editSeq = card ? cardEditSeqRef.current[card] || 0 : 0;
+    const isCardEdited = () =>
+      !!card && (cardEditSeqRef.current[card] || 0) !== editSeq;
     setBusy(card ? `integration:${card}` : name);
     setError("");
     setNotice("");
@@ -252,27 +326,23 @@ export function GeneralSettings() {
       });
       if (!result.success)
         throw new Error(result.error || t("failed_save"));
-      const editedDuringSave =
-        !!card && (cardEditSeqRef.current[card] || 0) !== editSeq;
-      if (!editedDuringSave) {
-        for (const key of Object.keys(payload)) {
-          dirtyKeysRef.current.delete(key);
-        }
-      }
       if (reload) {
         let fresh: Settings | null = null;
         try {
           fresh = await api<Settings>("/api/settings");
+          serverDataRef.current = fresh;
         } catch {
           fresh = null;
         }
         setData((old) => {
+          const editedNow = isCardEdited();
           const next: Settings = { ...old };
           if (fresh && "effective_import_mode" in fresh) {
             next.effective_import_mode = fresh.effective_import_mode ?? null;
           }
-          if (!editedDuringSave) {
+          if (!editedNow) {
             for (const key of Object.keys(payload)) {
+              dirtyKeysRef.current.delete(key);
               if (fresh) {
                 next[key] = fresh[key] ?? payload[key] ?? "";
               } else {
@@ -289,10 +359,15 @@ export function GeneralSettings() {
           return next;
         });
         await refreshRuntimeViews();
+      } else if (!isCardEdited()) {
+        for (const key of Object.keys(payload)) {
+          dirtyKeysRef.current.delete(key);
+          serverDataRef.current[key] = payload[key]!;
+        }
       }
       const savedText = t("settings_saved");
       setNotice(savedText);
-      if (card && !editedDuringSave) {
+      if (card && !isCardEdited()) {
         setCardStatus((old) => ({
           ...old,
           [card]: { state: "ok", text: savedText },
@@ -301,7 +376,7 @@ export function GeneralSettings() {
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setError(msg);
-      if (card && (cardEditSeqRef.current[card] || 0) === editSeq) {
+      if (card && !isCardEdited()) {
         setCardStatus((old) => ({
           ...old,
           [card]: { state: "error", text: msg },
@@ -311,6 +386,19 @@ export function GeneralSettings() {
       savingRef.current = false;
       setBusy("");
     }
+  }
+  function buildCardPayload(
+    fields: readonly (readonly [string, TranslationKey])[],
+  ): Settings {
+    const payload: Settings = {};
+    for (const [key] of fields) {
+      const val = data[key] ?? "";
+      if (isSensitive(key) && val === "--------") continue;
+      const serverVal = serverDataRef.current[key] ?? "";
+      if (!dirtyKeysRef.current.has(key) && val === serverVal) continue;
+      payload[key] = val;
+    }
+    return payload;
   }
   async function test(
     name: string,
@@ -327,7 +415,11 @@ export function GeneralSettings() {
     try {
       const payload = Object.fromEntries(
         fields
-          .filter(([key]) => data[key] !== undefined)
+          .filter(
+            ([key]) =>
+              data[key] !== undefined &&
+              !(name === "annas" && key === "annas_archive_secret_key"),
+          )
           .map(([key]) => [key, String(data[key] ?? "")]),
       );
       const result = await api<Result>(`/api/test/${name}`, {
@@ -389,7 +481,7 @@ export function GeneralSettings() {
             id="setting-import_mode"
             className={input}
             value={String(data.import_mode ?? "")}
-            disabled={!!busy}
+            disabled={!loaded || !!busy}
             onChange={(e) =>
               void save("import", { import_mode: e.target.value }, true)
             }
@@ -423,7 +515,7 @@ export function GeneralSettings() {
             id="remove-torrent-toggle"
             type="checkbox"
             checked={data.remove_torrent_after_import === true}
-            disabled={!!busy}
+            disabled={!loaded || !!busy}
             onChange={(e) =>
               void save(
                 "remove",
@@ -436,10 +528,26 @@ export function GeneralSettings() {
         </label>
         <label className="block">
           <input
+            id="file-org-toggle"
+            type="checkbox"
+            checked={data.file_org_enabled === true}
+            disabled={!loaded || !!busy}
+            onChange={(e) =>
+              void save(
+                "file_org",
+                { file_org_enabled: e.target.checked },
+                true,
+              )
+            }
+          />{" "}
+          {t("file_org_enabled")}
+        </label>
+        <label className="block">
+          <input
             id="foreign-lang-filter-toggle"
             type="checkbox"
             checked={data.foreign_lang_filter === true}
-            disabled={!!busy}
+            disabled={!loaded || !!busy}
             onChange={(e) =>
               void save(
                 "filter",
@@ -450,6 +558,52 @@ export function GeneralSettings() {
           />{" "}
           {t("filter_non_english_desc")}
         </label>
+        <form
+          className="border-t border-slate-800 pt-3 space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void save("paths", buildCardPayload(libraryPathFields), true, "paths");
+          }}
+        >
+          <h4 className="font-semibold text-sm">{t("s_library_paths")}</h4>
+          <p className="text-xs text-slate-400">{t("clear_field_hint")}</p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {libraryPathFields.map(([key, fieldLabel]) => (
+              <label key={key} className="block text-sm">
+                {t(fieldLabel)}
+                <input
+                  id={`setting-${key}`}
+                  className={input}
+                  type="text"
+                  autoComplete="off"
+                  value={String(data[key] ?? "")}
+                  onChange={(e) => edit(key, e.target.value, "paths")}
+                />
+              </label>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              disabled={!loaded || !!busy}
+              className={button}
+              data-action="savePaths"
+            >
+              {busy === "integration:paths" ? t("saving") : t("save")}
+            </button>
+            {cardStatus.paths && (
+              <span
+                role={cardStatus.paths.state === "error" ? "alert" : "status"}
+                className={
+                  cardStatus.paths.state === "ok"
+                    ? "text-sm text-emerald-400 break-words"
+                    : "text-sm text-red-400 break-words"
+                }
+              >
+                {cardStatus.paths.text}
+              </span>
+            )}
+          </div>
+        </form>
       </section>
       <section id="wanted-settings" className={box}>
         <h3 className="text-lg font-semibold">{t("s_wanted_title")}</h3>
@@ -480,7 +634,7 @@ export function GeneralSettings() {
           ))}
         </div>
         <button
-          disabled={!!busy}
+          disabled={!loaded || !!busy}
           data-action="saveWantedSettings"
           className={button}
           onClick={() =>
@@ -513,7 +667,7 @@ export function GeneralSettings() {
               id="setting-torrent_client"
               className={input}
               value={selectedTorrentClient}
-              disabled={!!busy}
+              disabled={!loaded || !!busy}
               onChange={(e) =>
                 void save(
                   "torrent_client",
@@ -548,12 +702,11 @@ export function GeneralSettings() {
             )}
         </div>
         <div className="grid gap-4 md:grid-cols-2">
-          {integrations.map(([name, label, fields]) => {
+          {integrations.map(({ name, label, enabledKey, canTest, fields }) => {
             const testInfo = tests[name];
             const saveInfo = cardStatus[name];
             const isSavingCard = busy === `integration:${name}`;
             const isTestingCard = testInfo?.state === "testing";
-            const canTest = !["annas", "komga", "calibre"].includes(name);
             return (
               <form
                 key={name}
@@ -562,20 +715,33 @@ export function GeneralSettings() {
                   e.preventDefault();
                   void save(
                     "integration",
-                    Object.fromEntries(
-                      fields
-                        .filter(
-                          ([key]) =>
-                            !(isSensitive(key) && data[key] === "--------"),
-                        )
-                        .map(([key]) => [key, data[key] ?? ""]),
-                    ),
+                    buildCardPayload(fields),
                     true,
                     name,
                   );
                 }}
               >
-                <h4 className="font-semibold">{label}</h4>
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="font-semibold">{label}</h4>
+                  {enabledKey && (
+                    <label className="flex items-center gap-1.5 text-sm">
+                      <input
+                        id={`setting-${enabledKey}`}
+                        type="checkbox"
+                        checked={data[enabledKey] === true}
+                        disabled={!loaded || !!busy}
+                        onChange={(e) =>
+                          void save(
+                            enabledKey,
+                            { [enabledKey]: e.target.checked },
+                            true,
+                          )
+                        }
+                      />
+                      {t("enabled")}
+                    </label>
+                  )}
+                </div>
                 {fields.map(([key, fieldLabel]) => (
                   <label key={key} className="block text-sm">
                     {t(fieldLabel)}
@@ -591,7 +757,7 @@ export function GeneralSettings() {
                 ))}
                 <div className="flex flex-wrap items-center gap-2">
                   <button
-                    disabled={!!busy}
+                    disabled={!loaded || !!busy}
                     className={button}
                     data-action="saveIntegration"
                     data-arg={name}
@@ -601,7 +767,7 @@ export function GeneralSettings() {
                   {canTest && (
                     <button
                       type="button"
-                      disabled={isTestingCard || isSavingCard}
+                      disabled={!loaded || isTestingCard || isSavingCard}
                       className={button}
                       data-action="testConnection"
                       data-arg={name}
@@ -646,24 +812,56 @@ export function GeneralSettings() {
       <section className={box}>
         <h3 className="text-lg font-semibold">{t("s_search_sources")}</h3>
         <div id="sources-list" className="space-y-2">
-          {sources.map((source, index) => (
-            <div
-              key={source.name || index}
-              className="flex gap-2 justify-between"
-            >
-              <span>
-                {source.label || source.name}{" "}
-                <small>
-                  {source.search_tab && source.search_tab in searchTabs
-                    ? t(searchTabs[source.search_tab]!)
-                    : source.search_tab || source.download_type}
-                </small>
-              </span>
-              <span>
-                {source.enabled === false ? t("disabled") : t("enabled")}
-              </span>
-            </div>
-          ))}
+          {sources.map((source, index) => {
+            const toggleKey = source.name
+              ? sourceToggleKeys[source.name]
+              : undefined;
+            const isEnabled =
+              toggleKey && toggleKey in data
+                ? data[toggleKey] === true
+                : source.enabled !== false;
+            const isSharedTPB = toggleKey === "tpb_enabled";
+            return (
+              <div
+                key={source.name || index}
+                className="flex gap-2 justify-between items-center"
+              >
+                <span>
+                  {source.label || source.name}{" "}
+                  <small>
+                    {source.search_tab && source.search_tab in searchTabs
+                      ? t(searchTabs[source.search_tab]!)
+                      : source.search_tab || source.download_type}
+                  </small>
+                </span>
+                {toggleKey ? (
+                  <label
+                    className="flex items-center gap-1.5 text-sm"
+                    title={isSharedTPB ? t("shared_toggle_hint") : undefined}
+                  >
+                    <input
+                      id={`source-toggle-${source.name}`}
+                      type="checkbox"
+                      checked={isEnabled}
+                      disabled={!loaded || !!busy}
+                      onChange={(e) =>
+                        void save(
+                          toggleKey,
+                          { [toggleKey]: e.target.checked },
+                          true,
+                        )
+                      }
+                    />
+                    {isEnabled ? t("enabled") : t("disabled")}
+                  </label>
+                ) : (
+                  <span>
+                    {source.enabled === false ? t("disabled") : t("enabled")}
+                  </span>
+                )}
+              </div>
+            );
+          })}
         </div>
       </section>
       <section className={box}>

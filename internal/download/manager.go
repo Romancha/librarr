@@ -470,8 +470,8 @@ func (m *Manager) runDirectDownload(job *models.DownloadJob, fileURL, sourceID, 
 
 	m.updateJob(job, "importing", "Organizing file...", "")
 
-	// Try to extract author from EPUB metadata.
-	author := ""
+	// Start from search/caller authorHint, then prefer embedded EPUB metadata if available.
+	author := strings.TrimSpace(authorHint)
 	if strings.HasSuffix(strings.ToLower(filePath), ".epub") {
 		if meta, err := organize.ExtractEPUBMeta(filePath); err == nil && meta.Author != "" {
 			author = meta.Author
@@ -530,13 +530,14 @@ func (m *Manager) GetDownloads() []models.DownloadStatus {
 
 	// Active torrent client (qBittorrent, Transmission or rTorrent).
 	if tc := m.activeTorrent(); tc != nil {
+		_, qbCat, _, abCat, _, mangaCat := m.cfg.QBPaths()
 		for _, cat := range []struct {
 			name  string
 			label string
 		}{
-			{m.cfg.QBCategory, "torrent"},
-			{m.cfg.QBAudiobookCategory, "audiobook"},
-			{m.cfg.QBMangaCategory, "manga"},
+			{qbCat, "torrent"},
+			{abCat, "audiobook"},
+			{mangaCat, "manga"},
 		} {
 			torrents, err := tc.GetTorrents(cat.name)
 			if err != nil {
@@ -619,7 +620,8 @@ func (m *Manager) DeleteTorrent(hash string) error {
 		return fmt.Errorf("no torrent download client configured")
 	}
 	var listErr error
-	for _, category := range []string{m.cfg.QBCategory, m.cfg.QBAudiobookCategory, m.cfg.QBMangaCategory} {
+	_, qbCat, _, abCat, _, mangaCat := m.cfg.QBPaths()
+	for _, category := range []string{qbCat, abCat, mangaCat} {
 		torrents, err := tc.GetTorrents(category)
 		if err != nil {
 			listErr = err
@@ -665,7 +667,8 @@ func (m *Manager) ClearFinished() (int, int, error) {
 	// Clear completed torrents from the active torrent client.
 	torrentsCleared := 0
 	if tc := m.activeTorrent(); tc != nil {
-		for _, cat := range []string{m.cfg.QBCategory, m.cfg.QBAudiobookCategory, m.cfg.QBMangaCategory} {
+		_, qbCat, _, abCat, _, mangaCat := m.cfg.QBPaths()
+		for _, cat := range []string{qbCat, abCat, mangaCat} {
 			torrents, err := tc.GetTorrents(cat)
 			if err != nil {
 				continue

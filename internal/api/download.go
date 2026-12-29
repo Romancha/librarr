@@ -142,16 +142,7 @@ func (s *Server) handleTorrentDownload(w http.ResponseWriter, r *http.Request, r
 	}
 
 	// Determine save path and category based on media type.
-	savePath := s.cfg.QBSavePath
-	category := s.cfg.QBCategory
-	switch req.MediaType {
-	case "audiobook":
-		savePath = s.cfg.QBAudiobookSavePath
-		category = s.cfg.QBAudiobookCategory
-	case "manga":
-		savePath = s.cfg.QBMangaSavePath
-		category = s.cfg.QBMangaCategory
-	}
+	savePath, category := s.resolveSavePathAndCategory(req.MediaType)
 
 	err = s.downloadMgr.StartTorrentDownload(url, req.Title, savePath, category, req.InfoHash)
 	var verificationWarning *download.TorrentVerificationWarning

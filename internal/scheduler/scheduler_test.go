@@ -623,3 +623,29 @@ func TestWrongVolume(t *testing.T) {
 		}
 	}
 }
+
+func TestStartDownload_RoutesBookTrackerDownloadURLToTorrent(t *testing.T) {
+	f := newSchedFixture(t)
+	f.cfg.QBSavePath = "/downloads/books"
+	f.cfg.QBCategory = "librarr"
+	f.cfg.QBAudiobookSavePath = "/downloads/audiobooks"
+	f.cfg.QBAudiobookCategory = "audiobooks"
+
+	btResult := models.SearchResult{
+		Source:      "booktracker_audiobook",
+		Title:       "Дюна — Фрэнк Герберт [MP3]",
+		DownloadURL: "https://booktracker.org/download.php?t=42",
+		MediaType:   "audiobook",
+	}
+	item := models.WishlistItem{ID: 7, Title: "Дюна", MediaType: "audiobook"}
+	if _, err := f.s.startDownload(btResult, item); err != nil {
+		t.Fatalf("startDownload(booktracker_audiobook): %v", err)
+	}
+	if f.dl.count() != 1 {
+		t.Fatalf("expected 1 grab, got %d", f.dl.count())
+	}
+	g := f.dl.last()
+	if g.kind != "torrent" || g.url != btResult.DownloadURL {
+		t.Fatalf("expected torrent grab for %q, got %+v", btResult.DownloadURL, g)
+	}
+}

@@ -1284,3 +1284,56 @@ func TestGetTorrentFiles(t *testing.T) {
 		t.Errorf("expected RootFolder/file1.mp3, got: %s", files[0].Name)
 	}
 }
+
+func TestFetchBookTrackerTorrent_AuthenticatesAndValidates(t *testing.T) {
+	validTorrent := []byte("d8:announce15:http://test/ann4:infod4:name8:test.fb212:piece lengthi16384e6:pieces20:01234567890123456789ee")
+	var loginHit, dlHit bool
+	btSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login.php":
+			_ = r.ParseForm()
+			loginHit = true
+			if r.FormValue("login_username") == "reader" && r.FormValue("login_password") == "secret" {
+				http.SetCookie(w, &http.Cookie{Name: "bb_data", Value: "session_ok", Path: "/"})
+			}
+			w.WriteHeader(http.StatusOK)
+		case "/download.php":
+			dlHit = true
+			c, err := r.Cookie("bb_data")
+			if err != nil || c.Value != "session_ok" {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte("<html>Login required</html>"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-bittorrent")
+			w.Header().Set("Content-Disposition", `attachment; filename="[booktracker.org].t123.torrent"`)
+			_, _ = w.Write(validTorrent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer btSrv.Close()
+
+	cfg := &config.Config{
+		BookTrackerEnabled: true,
+		BookTrackerURL:     btSrv.URL,
+		BookTrackerUser:    "reader",
+		BookTrackerPass:    "secret",
+		UserAgent:          "test-agent",
+	}
+	q := NewQBittorrentClient(cfg)
+	dlURL := btSrv.URL + "/download.php?t=123"
+	if !q.shouldFetchTorrent(dlURL) {
+		t.Fatalf("expected shouldFetchTorrent(%q) == true", dlURL)
+	}
+	fetched, err := q.fetchTorrent(dlURL)
+	if err != nil {
+		t.Fatalf("fetchTorrent(BookTracker): %v", err)
+	}
+	if !loginHit || !dlHit {
+		t.Fatalf("expected both login and download hits, got login=%v dl=%v", loginHit, dlHit)
+	}
+	if fetched.infoHash == "" || len(fetched.body) != len(validTorrent) {
+		t.Fatalf("unexpected fetched torrent: hash=%q bytes=%d", fetched.infoHash, len(fetched.body))
+	}
+}

@@ -1,6 +1,7 @@
 package download
 
 import (
+	"archive/zip"
 	"fmt"
 	"io"
 	"net/http"
@@ -432,3 +433,44 @@ func TestFetchLibgenDownloadURL_ProgressBeforeRequest(t *testing.T) {
 
 // --- Silence linter (io import used only in some builds) ---
 var _ = io.Copy
+
+func TestSanitizeFilename_CyrillicAndRuneTruncation(t *testing.T) {
+	if got := sanitizeFilename("Война и мир — Том 1", 80); got != "Война и мир  Том 1" {
+		t.Errorf("sanitizeFilename Cyrillic = %q", got)
+	}
+	truncated := sanitizeFilename("Преступление и наказание", 12)
+	if len([]rune(truncated)) != 12 || truncated != "Преступление" {
+		t.Errorf("sanitizeFilename rune truncation = %q (runes=%d)", truncated, len([]rune(truncated)))
+	}
+}
+
+func TestDetectFileExtension_FB2AndFB2Zip(t *testing.T) {
+	dir := t.TempDir()
+
+	fb2Path := filepath.Join(dir, "book.epub")
+	fb2Content := `<?xml version="1.0" encoding="utf-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><body><p>Привет</p></body></FictionBook>`
+	if err := os.WriteFile(fb2Path, []byte(fb2Content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ext, err := detectFileExtension(fb2Path); err != nil || ext != ".fb2" {
+		t.Errorf("FB2 detectFileExtension = (%q, %v), want (.fb2, nil)", ext, err)
+	}
+
+	fb2ZipPath := filepath.Join(dir, "book_zip.epub")
+	f, err := os.Create(fb2ZipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, err := zw.Create("war_and_peace.fb2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Write([]byte(fb2Content))
+	_ = zw.Close()
+	_ = f.Close()
+
+	if ext, err := detectFileExtension(fb2ZipPath); err != nil || ext != ".fb2.zip" {
+		t.Errorf("FB2.zip detectFileExtension = (%q, %v), want (.fb2.zip, nil)", ext, err)
+	}
+}

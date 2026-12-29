@@ -26,6 +26,7 @@ type ZLibrary struct {
 	client *http.Client
 
 	mu          sync.Mutex
+	authGen     uint64
 	loggedIn    bool
 	sessionTS   time.Time
 	personalURL string
@@ -58,14 +59,53 @@ func (z *ZLibrary) Enabled() bool {
 func (z *ZLibrary) SearchTab() string    { return "main" }
 func (z *ZLibrary) DownloadType() string { return "direct" }
 
+// ResetAuth clears cached Z-Library session state and cookies so updated
+// credentials or mirror URLs take effect immediately without waiting on in-flight HTTP.
+func (z *ZLibrary) ResetAuth() {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	z.authGen++
+	z.loggedIn = false
+	z.sessionTS = time.Time{}
+	z.personalURL = ""
+	jar, _ := cookiejar.New(nil)
+	zlClient := &http.Client{
+		Timeout:       z.client.Timeout,
+		CheckRedirect: z.client.CheckRedirect,
+		Jar:           jar,
+		Transport:     z.client.Transport,
+	}
+	z.client = zlClient
+}
+
+func (z *ZLibrary) getClient() *http.Client {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	return z.client
+}
+
+func (z *ZLibrary) getPersonalURL() string {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	return z.personalURL
+}
+
+func (z *ZLibrary) resolveBaseURL(configuredURL string) string {
+	if configuredURL != "" {
+		return strings.TrimRight(configuredURL, "/")
+	}
+	if z.cfg.Sources != nil {
+		return strings.TrimRight(z.cfg.Sources.ZLibraryDefault, "/")
+	}
+	return ""
+}
+
 // apiBase returns the API base URL — user-supplied ZLibraryURL takes
 // precedence; otherwise we fall back to the value in the runtime sources
 // registry.
 func (z *ZLibrary) apiBase() string {
-	if z.cfg.ZLibraryURL != "" {
-		return strings.TrimRight(z.cfg.ZLibraryURL, "/")
-	}
-	return strings.TrimRight(z.cfg.Sources.ZLibraryDefault, "/")
+	_, zlURL, _, _ := z.cfg.ZLibraryConfig()
+	return z.resolveBaseURL(zlURL)
 }
 
 // --- Z-Library API response types ---
@@ -84,22 +124,30 @@ type zlDomainsResponse struct {
 }
 
 // login authenticates with Z-Library and stores the session.
+// Network I/O runs without holding z.mu so ResetAuth() never blocks on a hung mirror.
 func (z *ZLibrary) login(ctx context.Context) error {
 	z.mu.Lock()
-	defer z.mu.Unlock()
-
 	// Re-use session if still fresh (login lasts ~1 hour).
 	if z.loggedIn && time.Since(z.sessionTS) < 55*time.Minute {
+		z.mu.Unlock()
 		return nil
 	}
+	gen := z.authGen
+	client := z.client
+	z.mu.Unlock()
 
-	baseURL := z.apiBase()
+	// Take a single consistent snapshot of URL + credentials.
+	_, zlURL, zlEmail, zlPassword := z.cfg.ZLibraryConfig()
+	baseURL := z.resolveBaseURL(zlURL)
+	if baseURL == "" {
+		return fmt.Errorf("zlibrary base URL is not configured")
+	}
 	loginURL := fmt.Sprintf("%s/rpc.php", baseURL)
 
 	form := url.Values{}
 	form.Set("isModal", "true")
-	form.Set("email", z.cfg.ZLibraryEmail)
-	form.Set("password", z.cfg.ZLibraryPassword)
+	form.Set("email", zlEmail)
+	form.Set("password", zlPassword)
 	form.Set("site_mode", "books")
 	form.Set("action", "login")
 	form.Set("redirectUrl", baseURL+"/")
@@ -113,7 +161,7 @@ func (z *ZLibrary) login(ctx context.Context) error {
 	req.Header.Set("User-Agent", z.cfg.UserAgent)
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 
-	resp, err := z.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("zlibrary login: %w", err)
 	}
@@ -135,47 +183,56 @@ func (z *ZLibrary) login(ctx context.Context) error {
 		return fmt.Errorf("zlibrary login failed: missing session credentials")
 	}
 
-	z.loggedIn = true
-	z.sessionTS = time.Now()
 	slog.Debug("z-library login successful")
 
-	// Resolve personal download domain.
-	if err := z.resolveDomains(ctx); err != nil {
+	// Resolve personal download domain using the same snapshot baseURL & client.
+	personalURL, err := z.resolveDomains(ctx, client, baseURL)
+	if err != nil {
 		slog.Warn("z-library domain resolution failed, using default", "error", err)
-		z.personalURL = baseURL
+		personalURL = baseURL
+	}
+
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	if z.authGen != gen {
+		return fmt.Errorf("zlibrary credentials changed during login")
+	}
+	z.loggedIn = true
+	z.sessionTS = time.Now()
+	if personalURL != "" {
+		z.personalURL = personalURL
 	}
 
 	return nil
 }
 
 // resolveDomains fetches the personal download domain list.
-func (z *ZLibrary) resolveDomains(ctx context.Context) error {
-	baseURL := z.apiBase()
+func (z *ZLibrary) resolveDomains(ctx context.Context, client *http.Client, baseURL string) (string, error) {
 	domainsURL := fmt.Sprintf("%s/eapi/info/domains", baseURL)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", domainsURL, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	req.Header.Set("User-Agent", z.cfg.UserAgent)
 
-	resp, err := z.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("zlibrary domains: %w", err)
+		return "", fmt.Errorf("zlibrary domains: %w", err)
 	}
 	defer resp.Body.Close()
 
 	var domainsResp zlDomainsResponse
 	if err := json.NewDecoder(resp.Body).Decode(&domainsResp); err != nil {
-		return fmt.Errorf("zlibrary decode domains: %w", err)
+		return "", fmt.Errorf("zlibrary decode domains: %w", err)
 	}
 
 	if domainsResp.Success && len(domainsResp.Domains) > 0 {
-		z.personalURL = "https://" + domainsResp.Domains[0]
 		slog.Debug("z-library personal domain resolved", "domain", domainsResp.Domains[0])
+		return "https://" + domainsResp.Domains[0], nil
 	}
 
-	return nil
+	return "", nil
 }
 
 // Search performs a search against the Z-Library API.
@@ -201,7 +258,7 @@ func (z *ZLibrary) Search(ctx context.Context, query string) ([]models.SearchRes
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", z.cfg.UserAgent)
 
-	resp, err := z.client.Do(req)
+	resp, err := z.getClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("zlibrary search: %w", err)
 	}
@@ -223,6 +280,10 @@ func (z *ZLibrary) Search(ctx context.Context, query string) ([]models.SearchRes
 			return nil, fmt.Errorf("zlibrary re-auth: %w", err)
 		}
 
+		// Recompute search URL in case ZLibraryURL changed between attempts.
+		baseURL = z.apiBase()
+		searchURL = fmt.Sprintf("%s/eapi/book/search", baseURL)
+
 		// Retry search.
 		req2, err := http.NewRequestWithContext(ctx, "POST", searchURL, bytes.NewReader(body))
 		if err != nil {
@@ -231,7 +292,7 @@ func (z *ZLibrary) Search(ctx context.Context, query string) ([]models.SearchRes
 		req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req2.Header.Set("User-Agent", z.cfg.UserAgent)
 
-		resp2, err := z.client.Do(req2)
+		resp2, err := z.getClient().Do(req2)
 		if err != nil {
 			return nil, fmt.Errorf("zlibrary search retry: %w", err)
 		}
@@ -266,13 +327,14 @@ func (z *ZLibrary) Search(ctx context.Context, query string) ([]models.SearchRes
 		}
 
 		// Construct download URL using personal domain.
+		personalURL := z.getPersonalURL()
 		downloadURL := ""
 		if book.DL != "" {
 			downloadURL = zlibraryparse.AbsoluteURL(baseURL, book.DL)
-		} else if z.personalURL != "" && book.Hash != "" {
-			downloadURL = fmt.Sprintf("%s/dl/%d/%s", z.personalURL, book.ID, book.Hash)
-		} else if z.personalURL != "" {
-			downloadURL = fmt.Sprintf("%s/dl/%d", z.personalURL, book.ID)
+		} else if personalURL != "" && book.Hash != "" {
+			downloadURL = fmt.Sprintf("%s/dl/%d/%s", personalURL, book.ID, book.Hash)
+		} else if personalURL != "" {
+			downloadURL = fmt.Sprintf("%s/dl/%d", personalURL, book.ID)
 		}
 
 		coverURL := book.Cover

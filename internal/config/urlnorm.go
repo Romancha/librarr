@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net"
 	"regexp"
 	"strings"
 )
@@ -25,12 +26,48 @@ var schemeRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
 // their call, and mangling it into "http://unix://…" would be worse than the
 // original error.
 func NormalizeBaseURL(raw string) string {
+	return normalizeBaseURLWithScheme(raw, "http://")
+}
+
+// NormalizeExternalBaseURL cleans a public external source base URL (such as
+// BookTracker, Z-Library, or Flibusta). Scheme-less public hostnames default
+// to "https://" so login POSTs never travel in cleartext or get downgraded to
+// GET on an HTTP->HTTPS redirect; loopback/IP hosts still default to "http://".
+func NormalizeExternalBaseURL(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
 	if !schemeRe.MatchString(s) {
-		s = "http://" + s
+		return normalizeBaseURLWithScheme(s, defaultExternalScheme(s))
+	}
+	return normalizeBaseURLWithScheme(s, "https://")
+}
+
+func defaultExternalScheme(hostPath string) string {
+	hostPort := hostPath
+	if idx := strings.IndexAny(hostPort, "/?#"); idx >= 0 {
+		hostPort = hostPort[:idx]
+	}
+	host := hostPort
+	if h, _, err := net.SplitHostPort(hostPort); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	lower := strings.ToLower(host)
+	if lower == "localhost" || strings.HasSuffix(lower, ".local") || net.ParseIP(host) != nil {
+		return "http://"
+	}
+	return "https://"
+}
+
+func normalizeBaseURLWithScheme(raw, defaultScheme string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !schemeRe.MatchString(s) {
+		s = defaultScheme + s
 	}
 	// Trim trailing slashes so callers can concatenate "/api/..." without
 	// producing a double slash — but never trim into the scheme separator
@@ -56,6 +93,39 @@ var BaseURLSettingKeys = []string{
 	"komga_url",
 	"calibre_url",
 	"flibusta_url",
+	"zlibrary_url",
+	"booktracker_url",
+}
+
+// NormalizeSettingURL normalizes a base URL setting according to its key.
+func NormalizeSettingURL(key, raw string) string {
+	switch key {
+	case "flibusta_url":
+		return NormalizeFlibustaBaseURL(raw)
+	case "booktracker_url", "zlibrary_url":
+		return NormalizeExternalBaseURL(raw)
+	default:
+		return NormalizeBaseURL(raw)
+	}
+}
+
+// NormalizeFlibustaBaseURL cleans a Flibusta mirror URL and strips any
+// trailing "/opds" suffix so callers appending "/opds/search..." never
+// produce "/opds/opds/search".
+func NormalizeFlibustaBaseURL(raw string) string {
+	base := NormalizeExternalBaseURL(raw)
+	if base == "" {
+		return ""
+	}
+	scheme := schemeRe.FindString(base)
+	rest := base[len(scheme):]
+	for strings.HasSuffix(strings.ToLower(rest), "/opds") {
+		rest = strings.TrimRight(rest[:len(rest)-len("/opds")], "/")
+	}
+	if rest == "" || strings.HasPrefix(rest, "/") {
+		return ""
+	}
+	return scheme + rest
 }
 
 // normalizeServiceURLs runs every configured service base URL through
@@ -81,10 +151,10 @@ func (c *Config) normalizeServiceURLs() {
 		&c.DelugeURL,
 		&c.TransmissionURL,
 		&c.RTorrentURL,
-		&c.FlibustaURL,
-		&c.ZLibraryURL,
-		&c.BookTrackerURL,
 	} {
 		*field = NormalizeBaseURL(*field)
 	}
+	c.ZLibraryURL = NormalizeExternalBaseURL(c.ZLibraryURL)
+	c.BookTrackerURL = NormalizeExternalBaseURL(c.BookTrackerURL)
+	c.FlibustaURL = NormalizeFlibustaBaseURL(c.FlibustaURL)
 }

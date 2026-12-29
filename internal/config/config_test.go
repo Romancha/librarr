@@ -566,3 +566,64 @@ func TestLoad_NormalizesTorrentClientAlias(t *testing.T) {
 		t.Errorf("Load() TorrentClient = %q, want qbittorrent", cfg.TorrentClient)
 	}
 }
+
+func TestLoad_SourceAndQBSettingsFromFile(t *testing.T) {
+	settingsPath := t.TempDir() + "/settings.json"
+	body := `{
+	  "annas_archive_enabled": false,
+	  "flibusta_enabled": true,
+	  "flibusta_url": "https://flibusta.example/opds/",
+	  "booktracker_enabled": true,
+	  "booktracker_url": "booktracker.org",
+	  "booktracker_user": "reader",
+	  "booktracker_pass": "secret",
+	  "zlibrary_enabled": true,
+	  "zlibrary_url": "https://zlib.example/",
+	  "zlibrary_email": "reader@example.com",
+	  "zlibrary_password": "zpass",
+	  "tpb_enabled": true,
+	  "qb_category": "books-pilot",
+	  "qb_save_path": "/data/downloads/books-pilot",
+	  "qb_audiobook_category": "audiobooks-pilot",
+	  "qb_audiobook_save_path": "/data/downloads/audiobooks-pilot"
+	}`
+	if err := os.WriteFile(settingsPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SETTINGS_FILE", settingsPath)
+
+	cfg := Load()
+	if cfg.HasAnnasArchive() {
+		t.Errorf("expected HasAnnasArchive() == false when annas_archive_enabled=false")
+	}
+	if en, u := cfg.FlibustaConfig(); !en || u != "https://flibusta.example" {
+		t.Errorf("FlibustaConfig() = (%v, %q), want (true, https://flibusta.example)", en, u)
+	}
+	if en, u, usr, pw := cfg.BookTrackerConfig(); !en || u != "https://booktracker.org" || usr != "reader" || pw != "secret" {
+		t.Errorf("BookTrackerConfig() = (%v, %q, %q, %q)", en, u, usr, pw)
+	}
+	if en, u, em, pw := cfg.ZLibraryConfig(); !en || u != "https://zlib.example" || em != "reader@example.com" || pw != "zpass" {
+		t.Errorf("ZLibraryConfig() = (%v, %q, %q, %q)", en, u, em, pw)
+	}
+	if !cfg.HasTPB() {
+		t.Errorf("expected HasTPB() == true")
+	}
+	save, cat, abSave, abCat, _, _ := cfg.QBPaths()
+	if save != "/data/downloads/books-pilot" || cat != "books-pilot" ||
+		abSave != "/data/downloads/audiobooks-pilot" || abCat != "audiobooks-pilot" {
+		t.Errorf("QBPaths() = (%q, %q, %q, %q)", save, cat, abSave, abCat)
+	}
+
+	// Removing overrides from settings.json and calling ReloadSettingsFile()
+	// must restore both string and boolean/int/import_mode fields to their env baseline.
+	if err := os.WriteFile(settingsPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ReloadSettingsFile()
+	if !cfg.HasAnnasArchive() {
+		t.Errorf("ReloadSettingsFile() did not restore annas_archive_enabled baseline")
+	}
+	if cfg.HasFlibusta() || cfg.HasBookTracker() || cfg.HasZLibrary() || cfg.HasTPB() {
+		t.Errorf("ReloadSettingsFile() did not restore source enabled baselines")
+	}
+}

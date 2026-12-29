@@ -152,8 +152,7 @@ func NewAnnasArchive(cfg *config.Config, client *http.Client) *AnnasArchive {
 func (a *AnnasArchive) Name() string  { return "annas" }
 func (a *AnnasArchive) Label() string { return "Anna's Archive" }
 func (a *AnnasArchive) Enabled() bool {
-	domain, _ := a.cfg.AnnasConfig()
-	return domain != ""
+	return a.cfg.HasAnnasArchive()
 }
 func (a *AnnasArchive) SearchTab() string    { return "main" }
 func (a *AnnasArchive) DownloadType() string { return "direct" }

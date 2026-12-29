@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // EPUBMeta holds extracted EPUB metadata.
@@ -130,7 +131,7 @@ func VerifyEPUBTitle(epubPath, expectedTitle string, threshold float64) (bool, s
 	return false, meta.Title, nil
 }
 
-var wordExtractRe = regexp.MustCompile(`\w+`)
+var wordExtractRe = regexp.MustCompile(`[\p{L}\p{N}]+`)
 
 var epubStopwords = map[string]bool{
 	"the": true, "a": true, "an": true, "of": true, "in": true,
@@ -158,7 +159,7 @@ func wordOverlap(expected, actual string) float64 {
 func extractSignificantWords(s string) map[string]bool {
 	words := make(map[string]bool)
 	for _, w := range wordExtractRe.FindAllString(strings.ToLower(s), -1) {
-		if !epubStopwords[w] && len(w) > 1 {
+		if !epubStopwords[w] && utf8.RuneCountInString(w) > 1 {
 			words[w] = true
 		}
 	}

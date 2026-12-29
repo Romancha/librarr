@@ -66,7 +66,7 @@ func (t *ThePirateBay) Name() string {
 
 func (t *ThePirateBay) Label() string { return "ThePirateBay" }
 
-func (t *ThePirateBay) Enabled() bool { return t.cfg.TPBEnabled }
+func (t *ThePirateBay) Enabled() bool { return t.cfg.HasTPB() }
 
 func (t *ThePirateBay) SearchTab() string { return t.tab }
 

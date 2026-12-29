@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/JeremiahM37/librarr/internal/config"
 	"github.com/JeremiahM37/librarr/internal/models"
@@ -72,13 +73,29 @@ func (m *Manager) ForeignLangFilterEnabled() bool {
 	return m.foreignLangFilter
 }
 
-// ResetSources clears open circuit breakers for the named sources.
+type authResetter interface {
+	ResetAuth()
+}
+
+// ResetSources clears open circuit breakers and cached authentication state
+// for the named sources.
 func (m *Manager) ResetSources(names ...string) {
-	if m == nil || m.health == nil {
+	if m == nil {
 		return
 	}
+	wanted := make(map[string]bool, len(names))
 	for _, name := range names {
-		m.health.ResetSource(name)
+		wanted[name] = true
+		if m.health != nil {
+			m.health.ResetSource(name)
+		}
+	}
+	for _, s := range m.sources {
+		if wanted[s.Name()] {
+			if r, ok := s.(authResetter); ok {
+				r.ResetAuth()
+			}
+		}
 	}
 }
 
@@ -337,9 +354,12 @@ func (m *Manager) SourceMeta() []map[string]interface{} {
 // the foreign-language filter automatically — their results are always preserved.
 // The foreignLangFilter flag only affects sources that primarily return English content.
 func FilterResults(results []models.SearchResult, query string, foreignLangFilter bool) []models.SearchResult {
+	// If the user explicitly searched in a non-Latin script (e.g. Cyrillic),
+	// don't drop matching non-Latin results from Anna's Archive / Prowlarr.
+	applyForeignFilter := foreignLangFilter && !hasNonLatinLetters(query)
 	var filtered []models.SearchResult
 	for _, r := range results {
-		if foreignLangFilter && isForeignTitle(r.Title) && !isMultilangSource(r.Source) {
+		if applyForeignFilter && isForeignTitle(r.Title) && !isMultilangSource(r.Source) {
 			continue
 		}
 		if !titleRelevant(r.Title, query) {
@@ -348,6 +368,15 @@ func FilterResults(results []models.SearchResult, query string, foreignLangFilte
 		filtered = append(filtered, r)
 	}
 	return filtered
+}
+
+func hasNonLatinLetters(s string) bool {
+	for _, ch := range s {
+		if unicode.IsLetter(ch) && !unicode.In(ch, unicode.Latin) {
+			return true
+		}
+	}
+	return false
 }
 
 // isMultilangSource returns true for sources that naturally return non-English content.
@@ -394,7 +423,7 @@ func isForeignTitle(title string) bool {
 	return false
 }
 
-var wordRe = regexp.MustCompile(`\w+`)
+var wordRe = regexp.MustCompile(`[\p{L}\p{N}]+`)
 
 var stopwords = map[string]bool{
 	"the": true, "a": true, "an": true, "of": true, "in": true,
@@ -435,7 +464,7 @@ func extractWords(s string) map[string]bool {
 	words := make(map[string]bool)
 	for _, w := range wordRe.FindAllString(s, -1) {
 		w = strings.ToLower(w)
-		if !stopwords[w] && len(w) > 1 {
+		if !stopwords[w] && utf8.RuneCountInString(w) > 1 {
 			words[w] = true
 		}
 	}

@@ -129,9 +129,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"webnovel_enabled":    webNovelEnabled,
 		"mangadex_enabled":    mangaDexEnabled,
 		"audiobooks":          hasAudiobookSearch,
-		"foreign_lang_filter": s.searchMgr.ForeignLangFilterEnabled(),
-		"flibusta_enabled":    s.cfg.HasFlibusta(),
-		"zlibrary_enabled":    s.cfg.HasZLibrary(),
+		"foreign_lang_filter":   s.searchMgr.ForeignLangFilterEnabled(),
+		"annas_archive_enabled": s.cfg.HasAnnasArchive(),
+		"flibusta_enabled":      s.cfg.HasFlibusta(),
+		"zlibrary_enabled":      s.cfg.HasZLibrary(),
+		"booktracker_enabled":   s.cfg.HasBookTracker(),
+		"tpb_enabled":           s.cfg.HasTPB(),
 	}
 
 	// OIDC config (safe to expose — no secrets).

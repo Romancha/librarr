@@ -224,3 +224,54 @@ func TestZLibraryDisabled(t *testing.T) {
 		t.Errorf("Enabled() true without credentials; want false")
 	}
 }
+
+func TestZLibraryResetAuth_UsesUpdatedCredentials(t *testing.T) {
+	var loginCalls int
+	var lastEmail string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/rpc.php", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		loginCalls++
+		lastEmail = r.FormValue("email")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"errors":   []string{},
+			"response": map[string]interface{}{"user_id": 1, "user_key": "k"},
+		})
+	})
+	mux.HandleFunc("/eapi/info/domains", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "domains": []string{}})
+	})
+	mux.HandleFunc("/eapi/book/search", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": 1, "books": []interface{}{}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cfg := &config.Config{
+		ZLibraryURL:      srv.URL,
+		ZLibraryEmail:    "old@example.com",
+		ZLibraryPassword: "pw",
+		ZLibraryEnabled:  true,
+		UserAgent:        "test-agent",
+	}
+	z := NewZLibrary(cfg, &http.Client{Timeout: 5 * time.Second})
+
+	if _, err := z.Search(context.Background(), "book"); err != nil {
+		t.Fatalf("first Search: %v", err)
+	}
+	if loginCalls != 1 || lastEmail != "old@example.com" {
+		t.Fatalf("first login: calls=%d email=%q", loginCalls, lastEmail)
+	}
+
+	cfg.Lock()
+	cfg.ZLibraryEmail = "new@example.com"
+	cfg.Unlock()
+	z.ResetAuth()
+
+	if _, err := z.Search(context.Background(), "book"); err != nil {
+		t.Fatalf("second Search after ResetAuth: %v", err)
+	}
+	if loginCalls != 2 || lastEmail != "new@example.com" {
+		t.Fatalf("second login after ResetAuth: calls=%d email=%q, want calls=2 email=new@example.com", loginCalls, lastEmail)
+	}
+}

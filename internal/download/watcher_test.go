@@ -844,3 +844,52 @@ func TestImportEbookWaitsForEmptyFiles(t *testing.T) {
 		t.Fatalf("empty payload was organized into %s", w.cfg.EbookDir)
 	}
 }
+
+func TestImportEbook_ImportsFB2AndAudiobookIncomingDir(t *testing.T) {
+	dir := t.TempDir()
+	incoming := filepath.Join(dir, "incoming")
+	ebookDir := filepath.Join(dir, "ebooks")
+	abIncoming := filepath.Join(dir, "local-ab-incoming")
+	if err := os.MkdirAll(incoming, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fb2File := filepath.Join(incoming, "Война и мир.fb2")
+	if err := os.WriteFile(fb2File, []byte("<FictionBook>content</FictionBook>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err := db.New(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	cfg := &config.Config{
+		FileOrgEnabled:       true,
+		EbookDir:             ebookDir,
+		IncomingDir:          incoming,
+		AudiobookIncomingDir: abIncoming,
+		QBAudiobookSavePath:  "/remote/downloads/audiobooks",
+		ImportMode:           config.ImportModeCopy,
+	}
+	w := &Watcher{cfg: cfg, db: database, organizer: organize.NewOrganizer(cfg)}
+
+	// Verify AudiobookIncomingDir maps remote qBittorrent audiobook path cleanly.
+	mapped := w.resolveContentPath(TorrentInfo{
+		ContentPath: "/remote/downloads/audiobooks/Dune",
+		SavePath:    "/remote/downloads/audiobooks",
+	}, "audiobook")
+	wantMapped := filepath.Join(abIncoming, "Dune")
+	if mapped != wantMapped {
+		t.Errorf("resolveContentPath(audiobook) = %q, want %q", mapped, wantMapped)
+	}
+
+	// Verify .fb2 files are recognized and organized by importEbook.
+	inLib, err := w.importEbook(TorrentInfo{Name: "Война и мир"}, incoming, "torrent")
+	if err != nil {
+		t.Fatalf("importEbook(.fb2) error: %v", err)
+	}
+	if !inLib {
+		t.Errorf("expected .fb2 to be organized into library")
+	}
+}

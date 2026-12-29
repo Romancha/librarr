@@ -7,6 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -14,10 +16,15 @@ import (
 	"github.com/JeremiahM37/librarr/internal/config"
 	"github.com/JeremiahM37/librarr/internal/download"
 	"github.com/JeremiahM37/librarr/internal/netutil"
+	"github.com/JeremiahM37/librarr/internal/search"
 	"github.com/JeremiahM37/librarr/internal/sources"
 )
 
 const maskedValue = "--------"
+
+// annasTestScheme is the scheme used by handleTestAnnas (always https in
+// production; overridden to http in unit tests using httptest.NewServer).
+var annasTestScheme = "https"
 
 // sensitiveKeys are settings keys that should be masked in GET responses.
 var sensitiveKeys = map[string]bool{
@@ -68,21 +75,31 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	effectiveImportMode := config.ResolveEffectiveImportMode(s.cfg.ImportMode, s.cfg.RemoveTorrentAfterImport)
 	defaults := map[string]interface{}{
 		"file_org_enabled":            s.cfg.FileOrgEnabled,
+		"annas_archive_enabled":       !s.cfg.AnnasArchiveDisabled,
 		"annas_archive_domain":        s.cfg.AnnasArchiveDomain,
 		"annas_archive_secret_key":    s.cfg.AnnasArchiveSecretKey,
 		"ebook_dir":                   s.cfg.EbookDir,
 		"audiobook_dir":               s.cfg.AudiobookDir,
 		"manga_dir":                   s.cfg.MangaDir,
 		"incoming_dir":                s.cfg.IncomingDir,
+		"audiobook_incoming_dir":      s.cfg.AudiobookIncomingDir,
 		"rate_limit_enabled":          s.cfg.RateLimitEnabled,
 		"metrics_enabled":             s.cfg.MetricsEnabled,
 		"webnovel_enabled":            s.cfg.WebNovelEnabled,
 		"mangadex_enabled":            s.cfg.MangaDexEnabled,
+		"tpb_enabled":                 s.cfg.TPBEnabled,
 		"max_retries":                 s.cfg.MaxRetries,
 		"foreign_lang_filter":         foreignLangFilter,
 		"flibusta_enabled":            s.cfg.FlibustaEnabled,
 		"flibusta_url":                s.cfg.FlibustaURL,
 		"zlibrary_enabled":            s.cfg.ZLibraryEnabled,
+		"zlibrary_url":                s.cfg.ZLibraryURL,
+		"zlibrary_email":              s.cfg.ZLibraryEmail,
+		"zlibrary_password":           s.cfg.ZLibraryPassword,
+		"booktracker_enabled":         s.cfg.BookTrackerEnabled,
+		"booktracker_url":             s.cfg.BookTrackerURL,
+		"booktracker_user":            s.cfg.BookTrackerUser,
+		"booktracker_pass":            s.cfg.BookTrackerPass,
 		"remove_torrent_after_import": s.cfg.RemoveTorrentAfterImport,
 		"import_mode":                 config.NormalizeImportMode(s.cfg.ImportMode),
 		"effective_import_mode":       effectiveImportMode,
@@ -103,6 +120,12 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"qb_url":                  s.cfg.QBUrl,
 		"qb_user":                 s.cfg.QBUser,
 		"qb_pass":                 s.cfg.QBPass,
+		"qb_save_path":            s.cfg.QBSavePath,
+		"qb_category":             s.cfg.QBCategory,
+		"qb_audiobook_save_path":  s.cfg.QBAudiobookSavePath,
+		"qb_audiobook_category":   s.cfg.QBAudiobookCategory,
+		"qb_manga_save_path":      s.cfg.QBMangaSavePath,
+		"qb_manga_category":       s.cfg.QBMangaCategory,
 		"transmission_url":        s.cfg.TransmissionURL,
 		"transmission_user":       s.cfg.TransmissionUser,
 		"transmission_pass":       s.cfg.TransmissionPass,
@@ -271,6 +294,12 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	var importModeChanged bool
 	var newImportMode string
 	var flibustaToggled bool
+	var zlibraryToggled bool
+	var booktrackerToggled bool
+	var annasToggled bool
+	var tpbToggled bool
+	var webnovelToggled bool
+	var mangadexToggled bool
 	s.cfg.Lock()
 	if v, ok := data["remove_torrent_after_import"]; ok {
 		if b, ok := v.(bool); ok {
@@ -290,9 +319,11 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if b, ok := data["webnovel_enabled"].(bool); ok {
 		s.cfg.WebNovelEnabled = b
+		webnovelToggled = true
 	}
 	if b, ok := data["mangadex_enabled"].(bool); ok {
 		s.cfg.MangaDexEnabled = b
+		mangadexToggled = true
 	}
 	if b, ok := data["flibusta_enabled"].(bool); ok {
 		s.cfg.FlibustaEnabled = b
@@ -300,14 +331,45 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if b, ok := data["zlibrary_enabled"].(bool); ok {
 		s.cfg.ZLibraryEnabled = b
+		zlibraryToggled = true
+	}
+	if b, ok := data["booktracker_enabled"].(bool); ok {
+		s.cfg.BookTrackerEnabled = b
+		booktrackerToggled = true
+	}
+	if b, ok := data["annas_archive_enabled"].(bool); ok {
+		s.cfg.AnnasArchiveDisabled = !b
+		annasToggled = true
+	}
+	if b, ok := data["tpb_enabled"].(bool); ok {
+		s.cfg.TPBEnabled = b
+		tpbToggled = true
 	}
 	s.applyWantedSettingsLocked(data)
+	// Live-apply all string settings atomically under the same write lock so
+	// concurrent searches never observe an updated enabled flag with stale URLs/creds.
+	applied := s.cfg.ApplyRuntimeStringSettingsLocked(data)
 	s.cfg.Unlock()
-
-	// Live-apply all string settings (integrations, directories, Anna's Archive, etc.).
-	applied := s.cfg.ApplyRuntimeStringSettings(data)
 	if flibustaToggled {
 		applied["flibusta_enabled"] = true
+	}
+	if zlibraryToggled {
+		applied["zlibrary_enabled"] = true
+	}
+	if booktrackerToggled {
+		applied["booktracker_enabled"] = true
+	}
+	if annasToggled {
+		applied["annas_archive_enabled"] = true
+	}
+	if tpbToggled {
+		applied["tpb_enabled"] = true
+	}
+	if webnovelToggled {
+		applied["webnovel_enabled"] = true
+	}
+	if mangadexToggled {
+		applied["mangadex_enabled"] = true
 	}
 	s.applyRuntimeIntegrationSideEffects(applied)
 	s.settingsMu.Unlock()
@@ -378,7 +440,7 @@ func (s *Server) applyRuntimeIntegrationSideEffects(applied map[string]bool) {
 		}
 		slog.Info("Prowlarr settings updated live", "enabled", s.cfg.HasProwlarr())
 	}
-	if hasAnyAppliedKey(applied, "annas_archive_domain", "annas_archive_secret_key") {
+	if hasAnyAppliedKey(applied, "annas_archive_enabled", "annas_archive_domain", "annas_archive_secret_key") {
 		if s.searchMgr != nil {
 			s.searchMgr.ResetSources("annas", "annas_manga")
 		}
@@ -386,6 +448,33 @@ func (s *Server) applyRuntimeIntegrationSideEffects(applied map[string]bool) {
 	if hasAnyAppliedKey(applied, "flibusta_url", "flibusta_enabled") {
 		if s.searchMgr != nil {
 			s.searchMgr.ResetSources("flibusta")
+		}
+	}
+	if hasAnyAppliedKey(applied, "booktracker_enabled", "booktracker_url", "booktracker_user", "booktracker_pass") {
+		if s.searchMgr != nil {
+			s.searchMgr.ResetSources("booktracker", "booktracker_audiobook")
+		}
+		slog.Info("BookTracker settings updated live", "enabled", s.cfg.HasBookTracker())
+	}
+	if hasAnyAppliedKey(applied, "zlibrary_enabled", "zlibrary_url", "zlibrary_email", "zlibrary_password") {
+		if s.searchMgr != nil {
+			s.searchMgr.ResetSources("zlibrary")
+		}
+		slog.Info("Z-Library settings updated live", "enabled", s.cfg.HasZLibrary())
+	}
+	if applied["tpb_enabled"] {
+		if s.searchMgr != nil {
+			s.searchMgr.ResetSources("tpb", "tpb_audiobook")
+		}
+	}
+	if applied["webnovel_enabled"] {
+		if s.searchMgr != nil {
+			s.searchMgr.ResetSources("webnovel")
+		}
+	}
+	if applied["mangadex_enabled"] {
+		if s.searchMgr != nil {
+			s.searchMgr.ResetSources("mangadex")
 		}
 	}
 	if hasAnyAppliedKey(applied, "sabnzbd_url", "sabnzbd_api_key", "sabnzbd_category") {
@@ -467,7 +556,7 @@ func normalizeSettingURLs(data map[string]interface{}) {
 		if !isStr {
 			continue
 		}
-		data[key] = config.NormalizeBaseURL(str)
+		data[key] = config.NormalizeSettingURL(key, str)
 	}
 }
 
@@ -895,4 +984,427 @@ func (s *Server) handleTestSABnzbd(w http.ResponseWriter, r *http.Request) {
 		SABnzbdCategory: category,
 	})
 	writeJSON(w, http.StatusOK, tmpClient.Diagnose())
+}
+
+// resolveTestSecretField resolves a sensitive credential field while refusing
+// to substitute a saved server-side secret ("--------") if the test request
+// targets a different host/port or downgrades https -> http from the saved URL.
+func resolveTestSecretField(payload map[string]string, savedSecret, testURL, savedURL string, keys ...string) (string, bool) {
+	for _, k := range keys {
+		if v, ok := payload[k]; ok {
+			if v == maskedValue {
+				if !canReuseSavedSecret(testURL, savedURL) {
+					return "", false
+				}
+				return savedSecret, true
+			}
+			return v, true
+		}
+	}
+	if !canReuseSavedSecret(testURL, savedURL) {
+		return "", false
+	}
+	return savedSecret, true
+}
+
+func canReuseSavedSecret(testURL, savedURL string) bool {
+	if strings.TrimSpace(savedURL) == "" {
+		return true
+	}
+	uTest, err1 := url.Parse(testURL)
+	uSaved, err2 := url.Parse(savedURL)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if !strings.EqualFold(uTest.Host, uSaved.Host) {
+		return false
+	}
+	if strings.EqualFold(uSaved.Scheme, "https") && !strings.EqualFold(uTest.Scheme, "https") {
+		return false
+	}
+	return true
+}
+
+// handleTestFlibusta tests a Flibusta OPDS mirror using form overrides when
+// provided, verifying both HTTP reachability and an OPDS XML feed response.
+func (s *Server) handleTestFlibusta(w http.ResponseWriter, r *http.Request) {
+	payload, err := decodeOptionalTestPayload(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": "Invalid JSON",
+		})
+		return
+	}
+
+	_, savedURL := s.cfg.FlibustaConfig()
+	testURL := config.NormalizeFlibustaBaseURL(resolveTestField(payload, savedURL, false, "flibusta_url", "url"))
+	if testURL == "" {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Flibusta URL is required",
+		})
+		return
+	}
+	if err := validateTestURL(testURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": err.Error(),
+		})
+		return
+	}
+
+	client := newTestHTTPClient()
+	req, err := http.NewRequestWithContext(r.Context(), "GET", testURL+"/opds/search?searchType=books&searchTerm=test", nil)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Invalid URL",
+		})
+		return
+	}
+	req.Header.Set("User-Agent", s.cfg.UserAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Connection failed",
+		})
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "status": resp.StatusCode,
+			"error": fmt.Sprintf("HTTP %d", resp.StatusCode),
+		})
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Failed to read response",
+		})
+		return
+	}
+	lower := strings.ToLower(string(body))
+	if !strings.Contains(lower, "<feed") {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Response is not a valid OPDS feed",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"success": true,
+		"status":  resp.StatusCode,
+	})
+}
+
+// handleTestBookTracker tests BookTracker login using form overrides when
+// provided and verifies that an authenticated session cookie is returned.
+func (s *Server) handleTestBookTracker(w http.ResponseWriter, r *http.Request) {
+	payload, err := decodeOptionalTestPayload(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": "Invalid JSON",
+		})
+		return
+	}
+
+	_, savedURL, savedUser, savedPass := s.cfg.BookTrackerConfig()
+	testURL := config.NormalizeExternalBaseURL(resolveTestField(payload, savedURL, false, "booktracker_url", "url"))
+	user := resolveTestField(payload, savedUser, false, "booktracker_user", "username", "user")
+	pass, ok := resolveTestSecretField(payload, savedPass, testURL, savedURL, "booktracker_pass", "password", "pass")
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Re-enter password when testing a different BookTracker URL",
+		})
+		return
+	}
+
+	if testURL == "" || user == "" || pass == "" {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "BookTracker URL, username, and password are required",
+		})
+		return
+	}
+	if err := validateTestURL(testURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": err.Error(),
+		})
+		return
+	}
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"success": false, "error": "Failed to initialize HTTP client",
+		})
+		return
+	}
+	// Do not follow redirects on credential POSTs: http.Client stores Set-Cookie
+	// into jar before invoking CheckRedirect, so ErrUseLastResponse preserves
+	// 302 login cookies while preventing 307/308 cross-origin credential replay
+	// or https->http downgrades.
+	client := newTestHTTPClient()
+	client.Jar = jar
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	form := url.Values{
+		"login_username": {user},
+		"login_password": {pass},
+		"autologin":      {"1"},
+		"login":          {"1"},
+	}
+	req, err := http.NewRequestWithContext(r.Context(), "POST", testURL+"/login.php", strings.NewReader(form.Encode()))
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Invalid URL",
+		})
+		return
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", s.cfg.UserAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Connection failed",
+		})
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusFound {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "status": resp.StatusCode,
+			"error": fmt.Sprintf("HTTP %d", resp.StatusCode),
+		})
+		return
+	}
+
+	parsedURL, _ := url.Parse(testURL)
+	hasSession := search.HasBookTrackerSessionCookie(jar.Cookies(parsedURL))
+	if !hasSession && resp.Request != nil && resp.Request.URL != nil {
+		hasSession = search.HasBookTrackerSessionCookie(jar.Cookies(resp.Request.URL))
+	}
+	if !hasSession {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Login failed: invalid credentials or no session cookie",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"success": true,
+		"status":  resp.StatusCode,
+	})
+}
+
+// handleTestZLibrary tests Z-Library authentication using form overrides when
+// provided, falling back to the registry default URL when URL is empty.
+func (s *Server) handleTestZLibrary(w http.ResponseWriter, r *http.Request) {
+	payload, err := decodeOptionalTestPayload(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": "Invalid JSON",
+		})
+		return
+	}
+
+	_, savedURL, savedEmail, savedPass := s.cfg.ZLibraryConfig()
+	effectiveSavedURL := savedURL
+	if effectiveSavedURL == "" && s.cfg.Sources != nil {
+		effectiveSavedURL = config.NormalizeExternalBaseURL(s.cfg.Sources.ZLibraryDefault)
+	}
+	testURL := config.NormalizeExternalBaseURL(resolveTestField(payload, savedURL, false, "zlibrary_url", "url"))
+	if testURL == "" && s.cfg.Sources != nil {
+		testURL = config.NormalizeExternalBaseURL(s.cfg.Sources.ZLibraryDefault)
+	}
+	email := resolveTestField(payload, savedEmail, false, "zlibrary_email", "email")
+	pass, ok := resolveTestSecretField(payload, savedPass, testURL, effectiveSavedURL, "zlibrary_password", "password")
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Re-enter password when testing a different Z-Library URL",
+		})
+		return
+	}
+
+	if testURL == "" || email == "" || pass == "" {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Z-Library URL, email, and password are required",
+		})
+		return
+	}
+	if err := validateTestURL(testURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": err.Error(),
+		})
+		return
+	}
+
+	// Never follow redirects on credential POSTs so 307/308 or https->http
+	// redirects cannot replay Z-Library credentials to another origin.
+	client := newTestHTTPClient()
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	form := url.Values{}
+	form.Set("isModal", "true")
+	form.Set("email", email)
+	form.Set("password", pass)
+	form.Set("site_mode", "books")
+	form.Set("action", "login")
+	form.Set("redirectUrl", testURL+"/")
+	form.Set("gg_json_mode", "1")
+
+	req, err := http.NewRequestWithContext(r.Context(), "POST", testURL+"/rpc.php", strings.NewReader(form.Encode()))
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Invalid URL",
+		})
+		return
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+	req.Header.Set("User-Agent", s.cfg.UserAgent)
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Connection failed",
+		})
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "status": resp.StatusCode,
+			"error": fmt.Sprintf("HTTP %d", resp.StatusCode),
+		})
+		return
+	}
+
+	var loginResp struct {
+		Errors   []string `json:"errors"`
+		Response struct {
+			UserID  int    `json:"user_id"`
+			UserKey string `json:"user_key"`
+		} `json:"response"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&loginResp); err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Unexpected response from Z-Library",
+		})
+		return
+	}
+	if len(loginResp.Errors) > 0 || loginResp.Response.UserID == 0 || loginResp.Response.UserKey == "" {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Invalid Z-Library credentials",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"success": true,
+		"status":  resp.StatusCode,
+	})
+}
+
+// handleTestAnnas tests reachability of an Anna's Archive domain using form
+// overrides when provided, falling back to the registry default when empty,
+// and detects common anti-bot challenge walls or non-Anna pages.
+func (s *Server) handleTestAnnas(w http.ResponseWriter, r *http.Request) {
+	payload, err := decodeOptionalTestPayload(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": "Invalid JSON",
+		})
+		return
+	}
+
+	savedDomain, _ := s.cfg.AnnasConfig()
+	domain := sources.NormalizeDomain(resolveTestField(payload, savedDomain, false, "annas_archive_domain", "domain"))
+	if domain == "" && s.cfg.Sources != nil {
+		domain = sources.NormalizeDomain(s.cfg.Sources.Annas.Domain)
+	}
+	if domain == "" {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Anna's Archive domain is required",
+		})
+		return
+	}
+
+	testURL := annasTestScheme + "://" + domain + "/search?q=test"
+	if err := validateTestURL(testURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"success": false, "error": err.Error(),
+		})
+		return
+	}
+
+	client := newTestHTTPClient()
+	req, err := http.NewRequestWithContext(r.Context(), "GET", testURL, nil)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Invalid domain",
+		})
+		return
+	}
+	req.Header.Set("User-Agent", s.cfg.UserAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Connection failed",
+		})
+		return
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "error": "Failed to read response",
+		})
+		return
+	}
+	lower := strings.ToLower(string(body))
+	if strings.Contains(lower, "ddos-guard") ||
+		strings.Contains(lower, "cf-challenge") ||
+		strings.Contains(lower, "just a moment") ||
+		strings.Contains(lower, "hcaptcha") {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "status": resp.StatusCode,
+			"error": "Blocked by anti-bot challenge (DDoS-Guard/Cloudflare)",
+		})
+		return
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "status": resp.StatusCode,
+			"error": fmt.Sprintf("HTTP %d", resp.StatusCode),
+		})
+		return
+	}
+
+	if !strings.Contains(lower, "/md5/") &&
+		!strings.Contains(lower, "anna's archive") &&
+		!strings.Contains(lower, "anna’s archive") &&
+		!strings.Contains(lower, "annas-archive") {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false, "status": resp.StatusCode,
+			"error": "Response does not look like an Anna's Archive page",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"success": true,
+		"status":  resp.StatusCode,
+	})
 }

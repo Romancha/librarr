@@ -509,6 +509,10 @@ func (s *Server) registerAdminRoutes() {
 	s.mux.HandleFunc("POST /api/test/audiobookshelf", requireAdmin(s.handleTestAudiobookshelf))
 	s.mux.HandleFunc("POST /api/test/kavita", requireAdmin(s.handleTestKavita))
 	s.mux.HandleFunc("POST /api/test/sabnzbd", requireAdmin(s.handleTestSABnzbd))
+	s.mux.HandleFunc("POST /api/test/flibusta", requireAdmin(s.handleTestFlibusta))
+	s.mux.HandleFunc("POST /api/test/booktracker", requireAdmin(s.handleTestBookTracker))
+	s.mux.HandleFunc("POST /api/test/zlibrary", requireAdmin(s.handleTestZLibrary))
+	s.mux.HandleFunc("POST /api/test/annas", requireAdmin(s.handleTestAnnas))
 
 	// CSV bulk import (admin only — triggers downloads).
 	s.mux.HandleFunc("POST /api/import/csv", requireAdmin(s.handleCSVImport))

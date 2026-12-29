@@ -595,6 +595,28 @@ func (s *Scheduler) startDownload(result models.SearchResult, item models.Wishli
 			return "", err
 		}
 		return job.ID, nil
+	case result.MagnetURL != "" || result.InfoHash != "" || s.isTorrentResult(result):
+		dlURL := result.MagnetURL
+		if dlURL == "" && result.DownloadURL != "" {
+			dlURL = result.DownloadURL
+		}
+		if dlURL == "" && result.InfoHash != "" {
+			dlURL = "magnet:?xt=urn:btih:" + result.InfoHash
+		}
+		if dlURL == "" {
+			return "", errors.New("torrent release has no downloadable link")
+		}
+		savePath, category := s.resolveTorrentTarget(item.MediaType)
+		err := s.downloadMgr.StartTorrentDownload(dlURL, title, savePath, category, result.InfoHash)
+		if err != nil {
+			var verificationWarning *download.TorrentVerificationWarning
+			if errors.As(err, &verificationWarning) {
+				slog.Warn("scheduler: torrent accepted; verification pending", "title", title, "warning", err.Error())
+			} else {
+				return "", err
+			}
+		}
+		return download.TorrentWantedRef(result.InfoHash), nil
 	case result.DownloadURL != "" || result.EpubURL != "":
 		dlURL := result.DownloadURL
 		if dlURL == "" {
@@ -605,23 +627,40 @@ func (s *Scheduler) startDownload(result models.SearchResult, item models.Wishli
 			return "", err
 		}
 		return job.ID, nil
-	case result.MagnetURL != "" || result.InfoHash != "":
-		url := result.MagnetURL
-		if url == "" {
-			url = "magnet:?xt=urn:btih:" + result.InfoHash
-		}
-		err := s.downloadMgr.StartTorrentDownload(url, title, "", "", result.InfoHash)
-		if err != nil {
-			var verificationWarning *download.TorrentVerificationWarning
-			if errors.As(err, &verificationWarning) {
-				slog.Warn("scheduler: torrent accepted; verification pending", "title", title, "warning", err.Error())
-			} else {
-				return "", err
-			}
-		}
-		return download.TorrentWantedRef(result.InfoHash), nil
 	}
 	return "", errors.New("release has no downloadable link")
+}
+
+func (s *Scheduler) isTorrentResult(result models.SearchResult) bool {
+	if sm, ok := s.searchMgr.(interface {
+		GetSource(string) search.Searcher
+	}); ok && result.Source != "" {
+		if src := sm.GetSource(result.Source); src != nil {
+			return src.DownloadType() == "torrent"
+		}
+	}
+	switch result.Source {
+	case "prowlarr", "prowlarr_audiobook", "prowlarr_manga",
+		"booktracker", "booktracker_audiobook",
+		"tpb", "tpb_audiobook", "rutracker":
+		return true
+	}
+	return false
+}
+
+func (s *Scheduler) resolveTorrentTarget(bookType string) (string, string) {
+	if s.cfg == nil {
+		return "", ""
+	}
+	qbSave, qbCat, abSave, abCat, mangaSave, mangaCat := s.cfg.QBPaths()
+	switch bookType {
+	case "audiobook":
+		return abSave, abCat
+	case "manga":
+		return mangaSave, mangaCat
+	default:
+		return qbSave, qbCat
+	}
 }
 
 // record persists the outcome on the row and remembers it for the status API.

@@ -245,4 +245,27 @@ func TestFilterResults(t *testing.T) {
 			t.Errorf("expected English book, got %s", filtered[0].Title)
 		}
 	})
+
+	t.Run("cyrillic query preserves cyrillic results from annas and prowlarr", func(t *testing.T) {
+		input := []models.SearchResult{
+			{Source: "annas", Title: "Война и мир — Лев Толстой"},
+			{Source: "prowlarr", Title: "Война и мир [FB2]"},
+			{Source: "annas", Title: "Мастер и Маргарита"},
+		}
+		filtered := FilterResults(input, "Война и мир", true)
+		if len(filtered) != 2 {
+			t.Fatalf("expected 2 relevant Cyrillic results, got %d: %+v", len(filtered), filtered)
+		}
+	})
+
+	t.Run("cyrillic dedupe keeps distinct titles apart", func(t *testing.T) {
+		input := []models.SearchResult{
+			{Source: "annas", MD5: "aaa", Title: "Война и мир", Format: "epub", SizeHuman: "1.2 MB", MediaType: "ebook"},
+			{Source: "annas", MD5: "bbb", Title: "Мастер и Маргарита", Format: "epub", SizeHuman: "1.2 MB", MediaType: "ebook"},
+		}
+		deduped := CollapseDuplicateCopies(input)
+		if len(deduped) != 2 {
+			t.Fatalf("CollapseDuplicateCopies collapsed distinct Cyrillic books: got %d", len(deduped))
+		}
+	})
 }

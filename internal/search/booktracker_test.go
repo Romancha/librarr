@@ -173,3 +173,44 @@ func TestBookTrackerAudiobookTab(t *testing.T) {
 		}
 	}
 }
+
+func TestBookTrackerResetAuth_UsesUpdatedCredentials(t *testing.T) {
+	var loginCalls int
+	var lastUser string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/login.php") {
+			_ = r.ParseForm()
+			loginCalls++
+			lastUser = r.FormValue("login_username")
+			http.SetCookie(w, &http.Cookie{Name: "bb_data", Value: "user_" + lastUser, Path: "/"})
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = w.Write([]byte(booktrackerSearchPage))
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		BookTrackerURL: srv.URL, BookTrackerUser: "olduser", BookTrackerPass: "p",
+		BookTrackerEnabled: true, UserAgent: "test",
+	}
+	s := NewBookTracker(cfg, &http.Client{Timeout: 5 * time.Second}, "main")
+	if _, err := s.Search(context.Background(), "x"); err != nil {
+		t.Fatalf("first Search: %v", err)
+	}
+	if loginCalls != 1 || lastUser != "olduser" {
+		t.Fatalf("first login: calls=%d user=%q", loginCalls, lastUser)
+	}
+
+	cfg.Lock()
+	cfg.BookTrackerUser = "newuser"
+	cfg.Unlock()
+	s.ResetAuth()
+
+	if _, err := s.Search(context.Background(), "x"); err != nil {
+		t.Fatalf("second Search after ResetAuth: %v", err)
+	}
+	if loginCalls != 2 || lastUser != "newuser" {
+		t.Fatalf("second login after ResetAuth: calls=%d user=%q, want calls=2 user=newuser", loginCalls, lastUser)
+	}
+}

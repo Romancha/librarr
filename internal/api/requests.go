@@ -715,12 +715,13 @@ func scoreResult(r models.SearchResult, bookType string) int {
 
 // resolveSavePathAndCategory returns the qBittorrent save path and category for a book type.
 func (s *Server) resolveSavePathAndCategory(bookType string) (string, string) {
+	qbSave, qbCat, abSave, abCat, mangaSave, mangaCat := s.cfg.QBPaths()
 	switch bookType {
 	case "audiobook":
-		return s.cfg.QBAudiobookSavePath, s.cfg.QBAudiobookCategory
+		return abSave, abCat
 	case "manga":
-		return s.cfg.QBMangaSavePath, s.cfg.QBMangaCategory
+		return mangaSave, mangaCat
 	default:
-		return s.cfg.QBSavePath, s.cfg.QBCategory
+		return qbSave, qbCat
 	}
 }

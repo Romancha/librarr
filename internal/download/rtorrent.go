@@ -65,14 +65,14 @@ func (r *RTorrentClient) Name() string { return "rtorrent" }
 // fetched here and uploaded, and the result is checked by infohash when known.
 func (r *RTorrentClient) AddTorrent(torrentURL, title, savePath, category, expectedInfoHash string) error {
 	if category == "" {
-		category = r.cfg.QBCategory
+		_, category, _, _, _, _ = r.cfg.QBPaths()
 	}
 	expectedInfoHash = firstNonEmptyHash(expectedInfoHash, infoHashFromMagnet(torrentURL))
 	commands := r.loadCommands(category)
 	logTitle := netutil.SanitizeLogValue(title)
 
 	var err error
-	if isHTTPURL(torrentURL) && r.fetcher.isProwlarrTorrentURL(torrentURL) {
+	if r.fetcher.shouldFetchTorrent(torrentURL) {
 		var fetched fetchedTorrent
 		if fetched, err = r.fetcher.fetchTorrent(torrentURL); err != nil {
 			return err

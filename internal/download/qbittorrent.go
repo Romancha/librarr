@@ -14,6 +14,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"path"
 	"strings"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/JeremiahM37/librarr/internal/config"
 	"github.com/JeremiahM37/librarr/internal/netutil"
+	"github.com/JeremiahM37/librarr/internal/search"
 )
 
 // QBittorrentClient wraps the qBittorrent Web API.
@@ -267,11 +269,12 @@ func (q *QBittorrentClient) doRequestContext(ctx context.Context, method, path s
 
 // AddTorrent adds a torrent to qBittorrent.
 func (q *QBittorrentClient) AddTorrent(torrentURL, title, savePath, category, expectedInfoHash string) error {
+	defaultSavePath, defaultCategory, _, _, _, _ := q.cfg.QBPaths()
 	if savePath == "" {
-		savePath = q.cfg.QBSavePath
+		savePath = defaultSavePath
 	}
 	if category == "" {
-		category = q.cfg.QBCategory
+		category = defaultCategory
 	}
 
 	expectedInfoHash = firstNonEmptyHash(expectedInfoHash, infoHashFromMagnet(torrentURL))
@@ -282,7 +285,7 @@ func (q *QBittorrentClient) AddTorrent(torrentURL, title, savePath, category, ex
 	if isMagnetURL(torrentURL) {
 		slog.Info("submitting magnet to qBittorrent", "title", logTitle, "category", logCategory)
 		ids, err = q.addTorrentURL(torrentURL, savePath, category)
-	} else if isHTTPURL(torrentURL) && q.isProwlarrTorrentURL(torrentURL) {
+	} else if q.shouldFetchTorrent(torrentURL) {
 		slog.Info("fetching torrent before qBittorrent upload", "title", logTitle, "category", logCategory)
 		var fetched fetchedTorrent
 		if fetched, err = q.fetchTorrent(torrentURL); err == nil {
@@ -532,7 +535,26 @@ func (q *QBittorrentClient) isProwlarrTorrentURL(rawURL string) bool {
 	return err == nil
 }
 
+func (q *QBittorrentClient) isBookTrackerTorrentURL(rawURL string) bool {
+	if q.cfg == nil {
+		return false
+	}
+	_, btURL, btUser, btPass := q.cfg.BookTrackerConfig()
+	if btURL == "" || btUser == "" || btPass == "" {
+		return false
+	}
+	_, err := netutil.ValidateSameOriginHTTPURL(rawURL, btURL)
+	return err == nil
+}
+
+func (q *QBittorrentClient) shouldFetchTorrent(rawURL string) bool {
+	return isHTTPURL(rawURL) && (q.isProwlarrTorrentURL(rawURL) || q.isBookTrackerTorrentURL(rawURL))
+}
+
 func (q *QBittorrentClient) fetchTorrent(rawURL string) (fetchedTorrent, error) {
+	if q.isBookTrackerTorrentURL(rawURL) {
+		return q.fetchBookTrackerTorrent(rawURL)
+	}
 	if q.cfg == nil {
 		return fetchedTorrent{}, fmt.Errorf("Prowlarr URL is not configured")
 	}
@@ -652,6 +674,116 @@ func (q *QBittorrentClient) applyProwlarrAuth(req *http.Request) {
 		return
 	}
 	req.Header.Set("X-Api-Key", prowlarrAPIKey)
+}
+
+func (q *QBittorrentClient) fetchBookTrackerTorrent(rawURL string) (fetchedTorrent, error) {
+	if q.cfg == nil {
+		return fetchedTorrent{}, fmt.Errorf("BookTracker is not configured")
+	}
+	_, btURL, btUser, btPass := q.cfg.BookTrackerConfig()
+	if btURL == "" || btUser == "" || btPass == "" {
+		return fetchedTorrent{}, fmt.Errorf("BookTracker is not configured")
+	}
+	u, err := netutil.ValidateSameOriginHTTPURL(rawURL, btURL)
+	if err != nil {
+		return fetchedTorrent{}, fmt.Errorf("BookTracker torrent URL rejected: %w", err)
+	}
+	base, err := netutil.ValidateSameOriginHTTPURL(btURL, btURL)
+	if err != nil {
+		return fetchedTorrent{}, fmt.Errorf("configured BookTracker URL invalid: %w", err)
+	}
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return fetchedTorrent{}, fmt.Errorf("BookTracker cookie jar: %w", err)
+	}
+	timeout := q.fetchTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: q.client.Transport,
+		Jar:       jar,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("stopped after 5 redirects")
+			}
+			prev := via[len(via)-1].URL
+			if !strings.EqualFold(req.URL.Hostname(), prev.Hostname()) {
+				return fmt.Errorf("cross-host redirect blocked")
+			}
+			if strings.EqualFold(prev.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("https downgrade redirect blocked")
+			}
+			return nil
+		},
+	}
+
+	loginURL := base.Scheme + "://" + base.Host + "/login.php"
+	form := url.Values{
+		"login_username": {btUser},
+		"login_password": {btPass},
+		"autologin":      {"1"},
+		"login":          {"1"},
+	}
+	loginReq, err := http.NewRequest("POST", loginURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return fetchedTorrent{}, fmt.Errorf("BookTracker login request: %w", err)
+	}
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginReq.Header.Set("User-Agent", q.cfg.UserAgent)
+
+	loginResp, err := client.Do(loginReq)
+	if err != nil {
+		return fetchedTorrent{}, fmt.Errorf("BookTracker login: %s", netutil.SanitizeSensitiveText(err.Error()))
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(loginResp.Body, 64*1024))
+	loginResp.Body.Close()
+
+	if loginResp.StatusCode != http.StatusOK && loginResp.StatusCode != http.StatusFound {
+		return fetchedTorrent{}, fmt.Errorf("BookTracker login HTTP %d", loginResp.StatusCode)
+	}
+	hasSession := search.HasBookTrackerSessionCookie(jar.Cookies(base))
+	if !hasSession && loginResp.Request != nil && loginResp.Request.URL != nil {
+		hasSession = search.HasBookTrackerSessionCookie(jar.Cookies(loginResp.Request.URL))
+	}
+	if !hasSession {
+		return fetchedTorrent{}, fmt.Errorf("BookTracker login failed: no authenticated session cookie")
+	}
+
+	requestURL := base.Scheme + "://" + base.Host + u.RequestURI()
+	dlReq, err := http.NewRequest("GET", requestURL, nil)
+	if err != nil {
+		return fetchedTorrent{}, fmt.Errorf("BookTracker torrent request: %w", err)
+	}
+	dlReq.Header.Set("User-Agent", q.cfg.UserAgent)
+
+	resp, err := client.Do(dlReq)
+	if err != nil {
+		return fetchedTorrent{}, fmt.Errorf("fetch BookTracker torrent: %s", netutil.SanitizeSensitiveText(err.Error()))
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTorrentFetchBytes+1))
+	if err != nil {
+		return fetchedTorrent{}, fmt.Errorf("read BookTracker torrent response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fetchedTorrent{}, fmt.Errorf("fetch BookTracker torrent HTTP %d: %s", resp.StatusCode, summarizeHTTPBody(body))
+	}
+	if len(body) > maxTorrentFetchBytes {
+		return fetchedTorrent{}, fmt.Errorf("torrent response too large")
+	}
+	infoHash, err := validateTorrentBytes(resp.Header.Get("Content-Type"), body)
+	if err != nil {
+		return fetchedTorrent{}, err
+	}
+	return fetchedTorrent{
+		filename: torrentFilename(resp, rawURL),
+		body:     body,
+		infoHash: infoHash,
+	}, nil
 }
 
 func validateTorrentBytes(contentType string, body []byte) (string, error) {

@@ -2,6 +2,7 @@ package download
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 type TransmissionClient struct {
 	cfg        *config.Config
 	client     *http.Client
+	fetcher    *QBittorrentClient // shares guarded Prowlarr/BookTracker .torrent fetch
 	mu         sync.Mutex
 	sessionID  string
 	sessionURL string
@@ -34,8 +36,9 @@ type TransmissionClient struct {
 // NewTransmissionClient creates a new Transmission RPC client.
 func NewTransmissionClient(cfg *config.Config) *TransmissionClient {
 	return &TransmissionClient{
-		cfg:    cfg,
-		client: netutil.NewIntegrationHTTPClient(15 * time.Second),
+		cfg:     cfg,
+		client:  netutil.NewIntegrationHTTPClient(15 * time.Second),
+		fetcher: NewQBittorrentClient(cfg),
 	}
 }
 
@@ -83,16 +86,29 @@ type transmissionTorrent struct {
 // configured qBittorrent-equivalent defaults when empty, matching the
 // qBittorrent client's behaviour for drop-in parity.
 func (t *TransmissionClient) AddTorrent(torrentURL, title, savePath, category, expectedInfoHash string) error {
+	defaultSavePath, defaultCategory, _, _, _, _ := t.cfg.QBPaths()
 	if savePath == "" {
-		savePath = t.cfg.QBSavePath
+		savePath = defaultSavePath
 	}
 	if category == "" {
-		category = t.cfg.QBCategory
+		category = defaultCategory
 	}
 
 	args := map[string]interface{}{
-		"filename": torrentURL,
-		"paused":   false,
+		"paused": false,
+	}
+	if t.fetcher != nil && t.fetcher.shouldFetchTorrent(torrentURL) {
+		fetched, err := t.fetcher.fetchTorrent(torrentURL)
+		if err != nil {
+			return err
+		}
+		if fetched.magnetURL != "" {
+			args["filename"] = fetched.magnetURL
+		} else {
+			args["metainfo"] = base64.StdEncoding.EncodeToString(fetched.body)
+		}
+	} else {
+		args["filename"] = torrentURL
 	}
 	if savePath != "" {
 		args["download-dir"] = savePath
