@@ -347,5 +347,10 @@ export const fr: Record<TranslationKey, Message> = {
   registration_failed: "Échec de l'inscription",
   filter_non_english_desc:
     "Une fois activé, les livres aux titres non anglais sont masqués dans les sources anglophones. Les sources multilingues (Flibusta, Z-Library) affichent toujours tous les résultats.",
+  configure_source: "Configurer ↑",
+  source_missing_fields:
+    "Activé, mais inactif tant que les champs requis ne sont pas remplis et enregistrés.",
+  source_ready_to_enable:
+    "Configuré — activez l'interrupteur ci-dessus pour activer cette source.",
   dry_run: "[simulation]",
 };

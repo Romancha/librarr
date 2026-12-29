@@ -335,5 +335,10 @@ export const en = {
   registration_failed: "Registration failed",
   filter_non_english_desc:
     "When enabled, books with non-English titles are hidden from English-focused sources. Multilingual sources (Flibusta, Z-Library) always show all results.",
+  configure_source: "Configure ↑",
+  source_missing_fields:
+    "Enabled, but inactive until required fields are filled and saved.",
+  source_ready_to_enable:
+    "Configured — enable the toggle above to activate this source.",
   dry_run: "[dry run]",
 } satisfies Record<string, Message>;

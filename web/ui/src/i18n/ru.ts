@@ -227,4 +227,9 @@ export const ru: Partial<Record<TranslationKey, Message>> = {
   torrent_client_auto: "Автоматически",
   torrent_client_fallback: "{selected} не настроен; используется {active}.",
   torrent_client_unconfigured: "{selected} не настроен.",
+  configure_source: "Настроить ↑",
+  source_missing_fields:
+    "Включено, но неактивно: заполните обязательные поля и сохраните.",
+  source_ready_to_enable:
+    "Настроено — включите переключатель выше, чтобы активировать источник.",
 };

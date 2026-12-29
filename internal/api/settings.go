@@ -1394,8 +1394,7 @@ func (s *Server) handleTestAnnas(w http.ResponseWriter, r *http.Request) {
 
 	if !strings.Contains(lower, "/md5/") &&
 		!strings.Contains(lower, "anna's archive") &&
-		!strings.Contains(lower, "anna’s archive") &&
-		!strings.Contains(lower, "annas-archive") {
+		!strings.Contains(lower, "anna’s archive") {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"success": false, "status": resp.StatusCode,
 			"error": "Response does not look like an Anna's Archive page",

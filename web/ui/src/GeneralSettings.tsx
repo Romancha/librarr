@@ -23,6 +23,7 @@ interface IntegrationDef {
   name: string;
   label: string;
   enabledKey?: string;
+  requiredFields?: readonly string[];
   canTest: boolean;
   fields: readonly (readonly [string, TranslationKey])[];
 }
@@ -32,6 +33,7 @@ const integrations: readonly IntegrationDef[] = [
     name: "annas",
     label: "Anna’s Archive",
     enabledKey: "annas_archive_enabled",
+    requiredFields: ["annas_archive_domain"],
     canTest: true,
     fields: [
       ["annas_archive_domain", "field_domain"],
@@ -42,6 +44,7 @@ const integrations: readonly IntegrationDef[] = [
     name: "flibusta",
     label: "Flibusta",
     enabledKey: "flibusta_enabled",
+    requiredFields: ["flibusta_url"],
     canTest: true,
     fields: [["flibusta_url", "field_url"]],
   },
@@ -49,6 +52,7 @@ const integrations: readonly IntegrationDef[] = [
     name: "booktracker",
     label: "BookTracker",
     enabledKey: "booktracker_enabled",
+    requiredFields: ["booktracker_url", "booktracker_user", "booktracker_pass"],
     canTest: true,
     fields: [
       ["booktracker_url", "field_url"],
@@ -60,6 +64,7 @@ const integrations: readonly IntegrationDef[] = [
     name: "zlibrary",
     label: "Z-Library",
     enabledKey: "zlibrary_enabled",
+    requiredFields: ["zlibrary_email", "zlibrary_password"],
     canTest: true,
     fields: [
       ["zlibrary_url", "field_url"],
@@ -176,6 +181,23 @@ const sourceToggleKeys: Record<string, string> = {
   tpb: "tpb_enabled",
   tpb_audiobook: "tpb_enabled",
 };
+const sourceIntegrationMap: Record<string, string> = {
+  annas: "annas",
+  annas_manga: "annas",
+  flibusta: "flibusta",
+  booktracker: "booktracker",
+  booktracker_audiobook: "booktracker",
+  zlibrary: "zlibrary",
+};
+const integrationByName: Record<string, IntegrationDef> = Object.fromEntries(
+  integrations.map((def) => [def.name, def]),
+);
+function hasRequiredFields(def: IntegrationDef, settings: Settings): boolean {
+  if (!def.requiredFields || def.requiredFields.length === 0) return true;
+  return def.requiredFields.every(
+    (key) => String(settings[key] ?? "").trim() !== "",
+  );
+}
 const torrentClientLabels: Record<string, string> = {
   qbittorrent: "qBittorrent",
   transmission: "Transmission",
@@ -702,14 +724,18 @@ export function GeneralSettings() {
             )}
         </div>
         <div className="grid gap-4 md:grid-cols-2">
-          {integrations.map(({ name, label, enabledKey, canTest, fields }) => {
+          {integrations.map((def) => {
+            const { name, label, enabledKey, canTest, fields } = def;
             const testInfo = tests[name];
             const saveInfo = cardStatus[name];
             const isSavingCard = busy === `integration:${name}`;
             const isTestingCard = testInfo?.state === "testing";
+            const savedReady = loaded && hasRequiredFields(def, serverDataRef.current);
+            const isToggleOn = !!enabledKey && data[enabledKey] === true;
             return (
               <form
                 key={name}
+                id={`integration-${name}`}
                 className="border border-slate-700 rounded-lg p-4 space-y-3 min-w-0"
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -728,7 +754,7 @@ export function GeneralSettings() {
                       <input
                         id={`setting-${enabledKey}`}
                         type="checkbox"
-                        checked={data[enabledKey] === true}
+                        checked={isToggleOn}
                         disabled={!loaded || !!busy}
                         onChange={(e) =>
                           void save(
@@ -742,6 +768,16 @@ export function GeneralSettings() {
                     </label>
                   )}
                 </div>
+                {enabledKey && loaded && isToggleOn && !savedReady && (
+                  <p role="status" className="text-xs text-amber-400">
+                    {t("source_missing_fields")}
+                  </p>
+                )}
+                {enabledKey && loaded && !isToggleOn && savedReady && (
+                  <p role="status" className="text-xs text-slate-400">
+                    {t("source_ready_to_enable")}
+                  </p>
+                )}
                 {fields.map(([key, fieldLabel]) => (
                   <label key={key} className="block text-sm">
                     {t(fieldLabel)}
@@ -813,9 +849,24 @@ export function GeneralSettings() {
         <h3 className="text-lg font-semibold">{t("s_search_sources")}</h3>
         <div id="sources-list" className="space-y-2">
           {sources.map((source, index) => {
-            const toggleKey = source.name
+            const integrationName = source.name
+              ? sourceIntegrationMap[source.name]
+              : undefined;
+            const integrationDef = integrationName
+              ? integrationByName[integrationName]
+              : undefined;
+            const integrationReady =
+              !!integrationDef &&
+              loaded &&
+              hasRequiredFields(integrationDef, serverDataRef.current);
+            const directToggleKey = source.name
               ? sourceToggleKeys[source.name]
               : undefined;
+            const toggleKey =
+              directToggleKey ||
+              (integrationDef && integrationReady
+                ? integrationDef.enabledKey
+                : undefined);
             const isEnabled =
               toggleKey && toggleKey in data
                 ? data[toggleKey] === true
@@ -854,6 +905,30 @@ export function GeneralSettings() {
                     />
                     {isEnabled ? t("enabled") : t("disabled")}
                   </label>
+                ) : integrationDef ? (
+                  <button
+                    type="button"
+                    className="text-sm text-indigo-400 hover:text-indigo-300 underline"
+                    onClick={() => {
+                      const cardEl = document.getElementById(
+                        `integration-${integrationDef.name}`,
+                      );
+                      cardEl?.scrollIntoView({
+                        behavior: "smooth",
+                        block: "center",
+                      });
+                      const firstMissing = integrationDef.requiredFields?.find(
+                        (k) => String(data[k] ?? "").trim() === "",
+                      );
+                      if (firstMissing) {
+                        document
+                          .getElementById(`setting-${firstMissing}`)
+                          ?.focus();
+                      }
+                    }}
+                  >
+                    {t("configure_source")}
+                  </button>
                 ) : (
                   <span>
                     {source.enabled === false ? t("disabled") : t("enabled")}

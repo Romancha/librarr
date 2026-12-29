@@ -1372,7 +1372,7 @@ func TestTestEndpoints_SearchSources(t *testing.T) {
 		defer ddosSrv.Close()
 
 		ispSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte(`<html><body>Access restricted by ISP</body></html>`))
+			_, _ = w.Write([]byte(`<html><head><script src="https://parking.example/forsale.min.js?d=annas-archive.li"></script></head><body>Domain for sale</body></html>`))
 		}))
 		defer ispSrv.Close()
 
