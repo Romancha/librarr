@@ -150,6 +150,9 @@ func TestProwlarr_SearchAudiobook(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	if len(results) != 1 {
+		t.Fatalf("expected 1 deduplicated audiobook result, got %d", len(results))
+	}
 
 	for _, r := range results {
 		if r.Source != "prowlarr_audiobooks" {
@@ -425,8 +428,55 @@ func TestProwlarr_AudiobookSearchVariants(t *testing.T) {
 		t.Errorf("latin variants = %+v, want fallback 'Fourth Wing audiobook'", latin)
 	}
 
+	latinAlready := p.searchVariants("Fourth Wing audiobook", p.categoriesForTab())
+	if len(latinAlready) != 2 || latinAlready[1].query != "Fourth Wing audiobook" || len(latinAlready[1].categories) != 0 {
+		t.Errorf("latinAlready variants = %+v, want uncategorized fallback without duplicate 'audiobook' suffix", latinAlready)
+	}
+
 	cyr := p.searchVariants("четвертое крыло", p.categoriesForTab())
 	if len(cyr) != 2 || cyr[1].query != "четвертое крыло аудиокнига" {
 		t.Errorf("cyrillic variants = %+v, want fallback 'четвертое крыло аудиокнига'", cyr)
+	}
+
+	cyrAlready := p.searchVariants("четвертое крыло аудиокнига", p.categoriesForTab())
+	if len(cyrAlready) != 2 || cyrAlready[1].query != "четвертое крыло аудиокнига" || len(cyrAlready[1].categories) != 0 {
+		t.Errorf("cyrAlready variants = %+v, want uncategorized fallback without duplicate 'аудиокнига' suffix", cyrAlready)
+	}
+
+	manga := NewProwlarr(&config.Config{}, http.DefaultClient, "manga")
+	cyrManga := manga.searchVariants("Берсерк", manga.categoriesForTab())
+	if len(cyrManga) != 2 || cyrManga[1].query != "Берсерк манга" {
+		t.Errorf("cyrillic manga variants = %+v, want fallback 'Берсерк манга'", cyrManga)
+	}
+	cyrMangaAlready := manga.searchVariants("Берсерк манга", manga.categoriesForTab())
+	if len(cyrMangaAlready) != 2 || cyrMangaAlready[1].query != "Берсерк манга" || len(cyrMangaAlready[1].categories) != 0 {
+		t.Errorf("cyrMangaAlready variants = %+v, want uncategorized fallback without duplicate 'манга' suffix", cyrMangaAlready)
+	}
+}
+
+func TestProwlarr_DeduplicatesHashlessItemsAcrossVariants(t *testing.T) {
+	items := []prowlarrItem{
+		{Title: "Четвёртое крыло [MP3]", InfoHash: "ABCDEF", Indexer: "RuTracker", Protocol: "torrent"},
+		{Title: "Четвёртое крыло [MP3] copy", InfoHash: "abcdef", Indexer: "RuTracker", Protocol: "torrent"},
+		{Title: "Hashless By GUID", GUID: "guid-42", Indexer: "Idx1", Protocol: "torrent"},
+		{Title: "Hashless By DL", DownloadURL: "http://example.com/dl/1", Indexer: "Idx1", Protocol: "torrent"},
+		{Title: "Hashless By Title", Indexer: "Idx2", Protocol: "torrent"},
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(items)
+	}))
+	defer server.Close()
+
+	cfg := &config.Config{ProwlarrURL: server.URL, ProwlarrAPIKey: "key"}
+	p := NewProwlarr(cfg, server.Client(), "audiobook")
+
+	// Audiobook tab runs 2 variants; every item returned by both must dedup to 4 unique results.
+	results, err := p.Search(context.Background(), "четвертое крыло")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(results) != 4 {
+		t.Fatalf("expected 4 deduplicated results across variants, got %d: %+v", len(results), results)
 	}
 }

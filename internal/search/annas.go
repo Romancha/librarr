@@ -326,25 +326,26 @@ func (a *AnnasArchive) doSearch(ctx context.Context, query, ext string, seenMD5 
 	return results, nil
 }
 
+var sizeBytesRe = regexp.MustCompile(`([\d]+[.,]?\d*)\s*(GIB|MIB|KIB|GB|MB|KB|ГБ|МБ|КБ|B|Б)`)
+
 func parseSizeBytes(s string) float64 {
 	if s == "" {
 		return 0
 	}
-	re := regexp.MustCompile(`([\d.]+)\s*(GB|MB|KB|B)`)
-	m := re.FindStringSubmatch(strings.ToUpper(s))
+	m := sizeBytesRe.FindStringSubmatch(strings.ToUpper(s))
 	if len(m) < 3 {
 		return 0
 	}
-	val, err := strconv.ParseFloat(m[1], 64)
+	val, err := strconv.ParseFloat(strings.ReplaceAll(m[1], ",", "."), 64)
 	if err != nil {
 		return 0
 	}
 	switch m[2] {
-	case "GB":
+	case "GB", "GIB", "ГБ":
 		return val * 1e9
-	case "MB":
+	case "MB", "MIB", "МБ":
 		return val * 1e6
-	case "KB":
+	case "KB", "KIB", "КБ":
 		return val * 1e3
 	default:
 		return val

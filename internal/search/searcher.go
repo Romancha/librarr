@@ -311,7 +311,7 @@ func CollapseDuplicateCopies(results []models.SearchResult) []models.SearchResul
 // normalizeForDedupe reduces a field to its words so that punctuation, casing
 // and spacing differences don't keep two otherwise identical rows apart.
 func normalizeForDedupe(s string) string {
-	return strings.Join(wordRe.FindAllString(strings.ToLower(s), -1), " ")
+	return strings.Join(wordRe.FindAllString(normalizeSearchText(s), -1), " ")
 }
 
 // GetSources returns all registered sources.
@@ -432,7 +432,7 @@ var stopwords = map[string]bool{
 }
 
 func normalizeSearchText(s string) string {
-	return strings.ReplaceAll(strings.ToLower(s), "ё", "е")
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(s)), "ё", "е")
 }
 
 func titleRelevant(title, query string) bool {
@@ -440,38 +440,60 @@ func titleRelevant(title, query string) bool {
 }
 
 func resultRelevant(title, author, query string) bool {
-	if query == "" {
+	qNorm := normalizeSearchText(query)
+	if qNorm == "" {
 		return true
 	}
 	tNorm := normalizeSearchText(title)
 	aNorm := normalizeSearchText(author)
-	qNorm := normalizeSearchText(query)
 
-	combined := tNorm
-	if aNorm != "" {
-		combined = tNorm + " " + aNorm
+	// Direct substring match against title or author, or query containing the full title.
+	if tNorm != "" && (strings.Contains(tNorm, qNorm) || strings.Contains(qNorm, tNorm)) {
+		return true
 	}
-
-	// Direct substring match against title/author, or query containing the title.
-	if strings.Contains(combined, qNorm) || (tNorm != "" && strings.Contains(qNorm, tNorm)) {
+	if aNorm != "" && strings.Contains(aNorm, qNorm) {
 		return true
 	}
 
-	// Word overlap check across title + author.
 	qWords := extractWords(qNorm)
 	if len(qWords) == 0 {
 		return true
 	}
-	tWords := extractWords(combined)
+	tWords := extractWords(tNorm)
+	aWords := extractWords(aNorm)
 
-	overlap := 0
-	for w := range qWords {
-		if tWords[w] {
-			overlap++
+	// Allow author-only queries (e.g. "Rebecca Yarros" vs Author "Яррос Ребекка")
+	// when the author field covers every word of the query.
+	if len(aWords) > 0 {
+		authorOverlap := 0
+		for w := range qWords {
+			if aWords[w] {
+				authorOverlap++
+			}
+		}
+		if authorOverlap == len(qWords) {
+			return true
 		}
 	}
 
-	return float64(overlap)/float64(len(qWords)) >= 0.5
+	// For title or "title + author" queries, require at least one query word to
+	// match the title so unrelated books by the same author are not admitted.
+	titleOverlap := 0
+	combinedOverlap := 0
+	for w := range qWords {
+		inTitle := tWords[w]
+		if inTitle {
+			titleOverlap++
+		}
+		if inTitle || aWords[w] {
+			combinedOverlap++
+		}
+	}
+	if titleOverlap == 0 {
+		return false
+	}
+
+	return float64(combinedOverlap)/float64(len(qWords)) >= 0.5
 }
 
 func extractWords(s string) map[string]bool {

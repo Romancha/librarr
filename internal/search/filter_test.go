@@ -1,7 +1,9 @@
 package search
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/JeremiahM37/librarr/internal/models"
 )
@@ -44,6 +46,9 @@ func TestNormalizeForDedup(t *testing.T) {
 		{"The Great Gatsby", "thegreatgatsby"},
 		{"  Hello   World!  ", "helloworld"},
 		{"TEST-123_abc", "test123abc"},
+		{"Четвёртое крыло", "четвертоекрыло"},
+		{"Война и мир", "войнаимир"},
+		{"Мастер и Маргарита", "мастеримаргарита"},
 		{"", ""},
 	}
 
@@ -63,6 +68,17 @@ func TestNormalizeForDedup(t *testing.T) {
 			t.Errorf("expected length 60, got %d", len(result))
 		}
 	})
+
+	t.Run("cyrillic truncation is rune-safe at 60 runes", func(t *testing.T) {
+		longCyrillic := strings.Repeat("абвгдежзий", 8)
+		result := normalizeForDedup(longCyrillic)
+		if !utf8.ValidString(result) {
+			t.Fatalf("normalizeForDedup produced invalid UTF-8: %q", result)
+		}
+		if got := utf8.RuneCountInString(result); got != 60 {
+			t.Errorf("expected 60 runes, got %d", got)
+		}
+	})
 }
 
 func TestTitleRelevanceScore(t *testing.T) {
@@ -77,7 +93,9 @@ func TestTitleRelevanceScore(t *testing.T) {
 		{"Great Adventures", "great gatsby", 0},                       // 1 of 2 is not > half
 		{"Unrelated Book Title", "great gatsby", 0},                   // no match
 		{"", "great gatsby", 0},
-		{"Some Book", "", 3}, // empty query is substring of anything
+		{"Some Book", "", 3},                                       // empty query is substring of anything
+		{"Четвёртое крыло", "четвертое крыло", 3},                  // Cyrillic yo->ye substring
+		{"Крыло и пламя: четвёртое издание", "четвертое крыло", 2}, // Cyrillic all words present
 	}
 
 	for _, tt := range tests {
@@ -250,6 +268,25 @@ func TestFilterAndSortResults(t *testing.T) {
 			t.Errorf("expected ABB without abb_url and 0 seeders to be filtered, got %d", len(filtered))
 		}
 	})
+
+	t.Run("keeps distinct cyrillic torrent and booktracker releases and dedups yo variants", func(t *testing.T) {
+		results := []models.SearchResult{
+			{Source: "booktracker", Title: "Ребекка Яррос - Четвёртое крыло [EPUB]", Seeders: 5, Size: 500000},
+			{Source: "booktracker", Title: "Ребекка Яррос - Четвертое крыло [EPUB]", Seeders: 12, Size: 500000},
+			{Source: "booktracker", Title: "Ребекка Яррос - Железное пламя [FB2]", Seeders: 8, Size: 600000},
+			{Source: "torrent", Title: "Война и мир [FB2]", Seeders: 4, Size: 800000},
+			{Source: "torrent", Title: "Мастер и Маргарита [EPUB]", Seeders: 9, Size: 700000},
+		}
+		filtered := FilterAndSortResults(results, "яррос", 10000, 2000000000)
+		if len(filtered) != 4 {
+			t.Fatalf("expected 4 distinct Cyrillic releases after dedup, got %d: %+v", len(filtered), filtered)
+		}
+		for _, r := range filtered {
+			if strings.Contains(r.Title, "крыло") && r.Seeders != 12 {
+				t.Errorf("expected higher-seeder yo/ye duplicate to win, got seeders=%d", r.Seeders)
+			}
+		}
+	})
 }
 
 func TestSourcePriority(t *testing.T) {
@@ -299,6 +336,14 @@ func TestParseSizeBytes(t *testing.T) {
 		{"unknown", 0},
 		{"1.5GB", 1.5e9},
 		{"500MB", 500e6},
+		{"1.5 ГБ", 1.5e9},
+		{"500 МБ", 500e6},
+		{"1,5 МБ", 1.5e6},
+		{"10 КБ", 10e3},
+		{"100 Б", 100},
+		{"2 GiB", 2e9},
+		{"256 MiB", 256e6},
+		{"512 KiB", 512e3},
 	}
 
 	for _, tt := range tests {

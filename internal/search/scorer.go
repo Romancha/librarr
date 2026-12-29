@@ -3,6 +3,7 @@ package search
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/JeremiahM37/librarr/internal/models"
 )
@@ -47,8 +48,8 @@ func scoreTitleMatch(title, query string) float64 {
 	if query == "" {
 		return 20 // neutral
 	}
-	tLower := strings.ToLower(title)
-	qLower := strings.ToLower(query)
+	tLower := normalizeSearchText(title)
+	qLower := normalizeSearchText(query)
 
 	// Exact match.
 	if tLower == qLower {
@@ -87,29 +88,44 @@ func scoreAuthorMatch(result models.SearchResult, author string) float64 {
 		return 10 // neutral when no author specified
 	}
 
-	authorLower := strings.ToLower(author)
+	authorLower := normalizeSearchText(author)
 
 	// Check result author field.
 	if result.Author != "" {
-		resultAuthor := strings.ToLower(result.Author)
+		resultAuthor := normalizeSearchText(result.Author)
 		if resultAuthor == authorLower {
 			return 20
 		}
 		if strings.Contains(resultAuthor, authorLower) || strings.Contains(authorLower, resultAuthor) {
 			return 16
 		}
-		// Last name match.
-		authorParts := strings.Fields(authorLower)
-		resultParts := strings.Fields(resultAuthor)
+		// Reversed/reordered name match (e.g. "Last First" vs "First Last") and last-name match.
+		authorParts := extractContentWords(authorLower)
+		resultParts := extractContentWords(resultAuthor)
 		if len(authorParts) > 0 && len(resultParts) > 0 {
-			if authorParts[len(authorParts)-1] == resultParts[len(resultParts)-1] {
+			resultSet := make(map[string]bool, len(resultParts))
+			for _, p := range resultParts {
+				resultSet[p] = true
+			}
+			allMatch := true
+			for _, p := range authorParts {
+				if !resultSet[p] {
+					allMatch = false
+					break
+				}
+			}
+			if allMatch {
+				return 16
+			}
+			last := authorParts[len(authorParts)-1]
+			if resultParts[len(resultParts)-1] == last || (utf8.RuneCountInString(last) > 2 && resultSet[last]) {
 				return 14
 			}
 		}
 	}
 
 	// Check if author appears in title.
-	titleLower := strings.ToLower(result.Title)
+	titleLower := normalizeSearchText(result.Title)
 	if strings.Contains(titleLower, authorLower) {
 		return 12
 	}
@@ -117,7 +133,7 @@ func scoreAuthorMatch(result models.SearchResult, author string) float64 {
 	// Check partial author match in title.
 	authorParts := strings.Fields(authorLower)
 	for _, part := range authorParts {
-		if len(part) > 2 && strings.Contains(titleLower, part) {
+		if utf8.RuneCountInString(part) > 2 && strings.Contains(titleLower, part) {
 			return 8
 		}
 	}
@@ -229,8 +245,8 @@ func extractContentWords(s string) []string {
 	matches := wordRe.FindAllString(s, -1)
 	var words []string
 	for _, w := range matches {
-		w = strings.ToLower(w)
-		if !stopwords[w] && len(w) > 1 {
+		w = normalizeSearchText(w)
+		if !stopwords[w] && utf8.RuneCountInString(w) > 1 {
 			words = append(words, w)
 		}
 	}

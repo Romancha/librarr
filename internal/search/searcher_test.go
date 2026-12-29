@@ -272,13 +272,29 @@ func TestFilterResults(t *testing.T) {
 	t.Run("relevance matches author and folds yo to ye", func(t *testing.T) {
 		input := []models.SearchResult{
 			{Source: "flibusta", Title: "Четвёртое крыло [Fourth Wing]", Author: "Яррос Ребекка"},
+			{Source: "flibusta", Title: "Ониксовый шторм", Author: "Яррос Ребекка"},
 			{Source: "flibusta", Title: "Совсем другая книга", Author: "Другой Автор"},
 		}
-		for _, q := range []string{"Яррос", "четвертое крыло", "Яррос четвертое крыло"} {
+		// Author-only query matches both books by the author (even with reversed word order).
+		for _, q := range []string{"Яррос", "Ребекка Яррос", "Яррос Ребекка"} {
 			filtered := FilterResults(input, q, true)
-			if len(filtered) != 1 || filtered[0].Author != "Яррос Ребекка" {
-				t.Errorf("FilterResults(query=%q) = %+v, want only Яррос Ребекка", q, filtered)
+			if len(filtered) != 2 {
+				t.Errorf("FilterResults(author query=%q) = %+v, want 2 books by Яррос Ребекка", q, filtered)
 			}
+		}
+		// Title-only and Title+Author queries must NOT admit unrelated books by the same author.
+		for _, q := range []string{"четвертое крыло", "ЧЕТВЁРТОЕ КРЫЛО", "Яррос четвертое крыло", "четвертое крыло Яррос"} {
+			filtered := FilterResults(input, q, true)
+			if len(filtered) != 1 || filtered[0].Title != "Четвёртое крыло [Fourth Wing]" {
+				t.Errorf("FilterResults(query=%q) = %+v, want only Четвёртое крыло", q, filtered)
+			}
+		}
+		// Empty title only matches author-only queries.
+		if resultRelevant("", "Яррос Ребекка", "четвертое крыло") {
+			t.Error("empty title should not match unrelated title query")
+		}
+		if !resultRelevant("", "Яррос Ребекка", "Яррос") {
+			t.Error("empty title with matching author should match author-only query")
 		}
 	})
 }

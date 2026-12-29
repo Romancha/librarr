@@ -55,7 +55,7 @@ func (p *Prowlarr) DownloadType() string { return "torrent" }
 func (p *Prowlarr) Search(ctx context.Context, query string) ([]models.SearchResult, error) {
 	categories := p.categoriesForTab()
 	var allResults []models.SearchResult
-	seenHashes := make(map[string]bool)
+	seen := make(map[string]bool)
 
 	for _, search := range p.searchVariants(query, categories) {
 		results, err := p.doSearch(ctx, search)
@@ -64,17 +64,29 @@ func (p *Prowlarr) Search(ctx context.Context, query string) ([]models.SearchRes
 			continue
 		}
 		for _, r := range results {
-			if r.InfoHash != "" {
-				if seenHashes[r.InfoHash] {
-					continue
-				}
-				seenHashes[r.InfoHash] = true
+			key := prowlarrResultKey(r)
+			if seen[key] {
+				continue
 			}
+			seen[key] = true
 			allResults = append(allResults, r)
 		}
 	}
 
 	return allResults, nil
+}
+
+func prowlarrResultKey(r models.SearchResult) string {
+	if ih := strings.ToLower(strings.TrimSpace(r.InfoHash)); ih != "" {
+		return "ih:" + ih
+	}
+	if guid := strings.TrimSpace(r.GUID); guid != "" {
+		return "guid:" + guid
+	}
+	if dl := strings.TrimSpace(r.DownloadURL); dl != "" {
+		return "dl:" + dl
+	}
+	return "t:" + strings.ToLower(strings.TrimSpace(r.Indexer)) + "\x00" + normalizeSearchText(r.Title)
 }
 
 func (p *Prowlarr) categoriesForTab() []string {
@@ -104,24 +116,38 @@ func hasCyrillic(s string) bool {
 }
 
 func (p *Prowlarr) searchVariants(query string, categories []string) []prowlarrSearchParams {
+	trimmed := strings.TrimSpace(query)
+	norm := normalizeSearchText(trimmed)
 	switch p.tab {
 	case "audiobook":
-		suffix := " audiobook"
-		if hasCyrillic(query) {
-			suffix = " аудиокнига"
+		fallbackQuery := trimmed
+		if !strings.Contains(norm, "аудиокниг") && !strings.Contains(norm, "audiobook") {
+			if hasCyrillic(trimmed) {
+				fallbackQuery = trimmed + " аудиокнига"
+			} else {
+				fallbackQuery = trimmed + " audiobook"
+			}
 		}
 		return []prowlarrSearchParams{
-			{query: query, categories: categories, limit: 50},
-			{query: query + suffix, categories: nil, limit: 30},
+			{query: trimmed, categories: categories, limit: 50},
+			{query: fallbackQuery, categories: nil, limit: 30},
 		}
 	case "manga":
+		fallbackQuery := trimmed
+		if !strings.Contains(norm, "манг") && !strings.Contains(norm, "manga") {
+			if hasCyrillic(trimmed) {
+				fallbackQuery = trimmed + " манга"
+			} else {
+				fallbackQuery = trimmed + " manga"
+			}
+		}
 		return []prowlarrSearchParams{
-			{query: query, categories: categories, limit: 50},
-			{query: query + " manga", categories: nil, limit: 30},
+			{query: trimmed, categories: categories, limit: 50},
+			{query: fallbackQuery, categories: nil, limit: 30},
 		}
 	default:
 		return []prowlarrSearchParams{
-			{query: query, categories: categories, limit: 50},
+			{query: trimmed, categories: categories, limit: 50},
 		}
 	}
 }

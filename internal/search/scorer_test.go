@@ -229,3 +229,19 @@ func TestExtractFormatFromTitle(t *testing.T) {
 		}
 	}
 }
+
+func TestScoreResult_CyrillicYoFolding(t *testing.T) {
+	result := models.SearchResult{
+		Title:  "Четвёртое крыло",
+		Author: "Яррос Ребекка",
+		Source: "flibusta",
+		Format: "epub",
+	}
+	sb := ScoreResult(result, "четвертое крыло", "Ребекка Яррос")
+	if sb.TitleMatch < 35 {
+		t.Errorf("Cyrillic yo-folded exact title match should score >= 35, got %f", sb.TitleMatch)
+	}
+	if sb.AuthorMatch < 14 {
+		t.Errorf("reversed Cyrillic author match should score >= 14, got %f", sb.AuthorMatch)
+	}
+}

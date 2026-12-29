@@ -9,6 +9,9 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/JeremiahM37/librarr/internal/config"
 	"github.com/JeremiahM37/librarr/internal/models"
@@ -42,8 +45,8 @@ var (
 	flTagRe      = regexp.MustCompile(`<[^>]+>`)
 	flContentRe  = regexp.MustCompile(`(?s)<content[^>]*>(.*?)</content>`)
 	flSizeRe     = regexp.MustCompile(`(\d+[\.\d]*\s*[КKМMG]?[iI]?[БBb]?)`)
-	flBookIDRe   = regexp.MustCompile(`/b/(\d+)`)
-	flAuthorIDRe = regexp.MustCompile(`href="/opds/author/(\d+)"`)
+	flBookIDRe   = regexp.MustCompile(`(?:/b/|urn:b:)(\d+)`)
+	flAuthorIDRe = regexp.MustCompile(`<link[^>]*\bhref=["'][^"']*/opds/author/(\d+)(?:[/?#][^"']*)?["']`)
 )
 
 // formatPriority defines the preferred download format order.
@@ -57,6 +60,12 @@ var formatPriority = map[string]int{
 	"text/html":                      7,
 	"text/plain":                     8,
 }
+
+const (
+	flibustaMaxOPDSBytes       = 4 << 20
+	flibustaMaxResults         = 20
+	flibustaAuthorFallbackTime = 10 * time.Second
+)
 
 func (f *Flibusta) fetchOPDS(ctx context.Context, targetURL string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
@@ -75,9 +84,12 @@ func (f *Flibusta) fetchOPDS(ctx context.Context, targetURL string) (string, err
 		return "", fmt.Errorf("flibusta HTTP %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, flibustaMaxOPDSBytes))
 	if err != nil {
 		return "", fmt.Errorf("flibusta read body: %w", err)
+	}
+	if len(body) == flibustaMaxOPDSBytes {
+		slog.Debug("flibusta OPDS response hit size cap", "url", targetURL, "bytes", flibustaMaxOPDSBytes)
 	}
 	return string(body), nil
 }
@@ -93,24 +105,27 @@ func (f *Flibusta) Search(ctx context.Context, query string) ([]models.SearchRes
 		return nil, err
 	}
 
-	results := f.parseOPDSBooks(content)
+	results := f.parseOPDSBooks(content, flibustaMaxResults)
 	if len(results) == 0 {
 		// Flibusta's searchType=books matches book titles only. Fall back to
-		// author search so queries by author surname still return their books.
-		results = f.searchByAuthor(ctx, baseURL, query)
+		// author search so author and "author + title" queries still return matches.
+		authorResults, fbErr := f.searchByAuthor(ctx, baseURL, query)
+		if fbErr != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		results = authorResults
 	}
 
 	slog.Debug("flibusta search complete", "query", query, "results", len(results))
 	return results, nil
 }
 
-func (f *Flibusta) searchByAuthor(ctx context.Context, baseURL, query string) []models.SearchResult {
+func (f *Flibusta) lookupAuthorIDs(ctx context.Context, baseURL, term string) ([]string, error) {
 	authorsURL := fmt.Sprintf("%s/opds/search?searchType=authors&searchTerm=%s",
-		baseURL, url.QueryEscape(query))
+		baseURL, url.QueryEscape(term))
 	content, err := f.fetchOPDS(ctx, authorsURL)
 	if err != nil {
-		slog.Debug("flibusta author fallback failed", "query", query, "error", err)
-		return nil
+		return nil, err
 	}
 
 	seenAuthors := make(map[string]bool)
@@ -125,38 +140,134 @@ func (f *Flibusta) searchByAuthor(ctx context.Context, baseURL, query string) []
 			break
 		}
 	}
+	return authorIDs, nil
+}
 
-	seenBooks := make(map[string]bool)
-	var results []models.SearchResult
-	for _, id := range authorIDs {
-		booksURL := fmt.Sprintf("%s/opds/author/%s/alphabet", baseURL, id)
-		feed, err := f.fetchOPDS(ctx, booksURL)
-		if err != nil {
-			slog.Debug("flibusta author books fetch failed", "author_id", id, "error", err)
-			continue
+func (f *Flibusta) searchByAuthor(ctx context.Context, baseURL, query string) ([]models.SearchResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	fbCtx, cancel := context.WithTimeout(ctx, flibustaAuthorFallbackTime)
+	defer cancel()
+
+	authorIDs, err := f.lookupAuthorIDs(fbCtx, baseURL, query)
+	if err != nil {
+		if fbCtx.Err() == nil {
+			slog.Warn("flibusta author fallback failed", "query", query, "error", err)
 		}
-		for _, book := range f.parseOPDSBooks(feed) {
-			if book.SourceID != "" && seenBooks[book.SourceID] {
-				continue
-			}
-			if book.SourceID != "" {
-				seenBooks[book.SourceID] = true
-			}
-			results = append(results, book)
-			if len(results) >= 20 {
-				return results
+		return nil, err
+	}
+
+	// For combined "Author Title" / "Title Author" queries, full-query author
+	// search returns 0. Probe first and last non-short word as author surname.
+	if len(authorIDs) == 0 {
+		words := strings.Fields(query)
+		if len(words) >= 2 {
+			candidates := []string{words[0], words[len(words)-1]}
+			seenCand := make(map[string]bool, 2)
+			for _, tok := range candidates {
+				if fbCtx.Err() != nil {
+					break
+				}
+				norm := normalizeSearchText(tok)
+				if utf8.RuneCountInString(norm) < 3 || seenCand[norm] {
+					continue
+				}
+				seenCand[norm] = true
+				ids, tokErr := f.lookupAuthorIDs(fbCtx, baseURL, tok)
+				if tokErr != nil {
+					if fbCtx.Err() == nil {
+						slog.Warn("flibusta author token lookup failed", "token", tok, "error", tokErr)
+					}
+					continue
+				}
+				if len(ids) > 0 {
+					authorIDs = ids
+					break
+				}
 			}
 		}
 	}
-	return results
+
+	if len(authorIDs) == 0 {
+		return nil, fbCtx.Err()
+	}
+
+	// Fetch matched authors' book feeds concurrently within the bounded sub-context.
+	perAuthor := make([][]models.SearchResult, len(authorIDs))
+	var wg sync.WaitGroup
+	for idx, id := range authorIDs {
+		wg.Add(1)
+		go func(i int, authorID string) {
+			defer wg.Done()
+			if fbCtx.Err() != nil {
+				return
+			}
+			booksURL := fmt.Sprintf("%s/opds/author/%s/alphabet", baseURL, authorID)
+			feed, fetchErr := f.fetchOPDS(fbCtx, booksURL)
+			if fetchErr != nil {
+				if fbCtx.Err() == nil {
+					slog.Warn("flibusta author books fetch failed", "author_id", authorID, "error", fetchErr)
+				}
+				return
+			}
+			// Filter against query before capping so prolific authors' relevant
+			// titles later in the alphabet are not dropped by the 20-item limit.
+			var matched []models.SearchResult
+			for _, book := range f.parseOPDSBooks(feed, 0) {
+				if resultRelevant(book.Title, book.Author, query) {
+					matched = append(matched, book)
+				}
+			}
+			perAuthor[i] = matched
+		}(idx, id)
+	}
+	wg.Wait()
+
+	// Interleave across matched authors so the first author cannot starve the second.
+	seenBooks := make(map[string]bool)
+	var results []models.SearchResult
+	for round := 0; len(results) < flibustaMaxResults; round++ {
+		progressed := false
+		for _, list := range perAuthor {
+			if round >= len(list) {
+				continue
+			}
+			progressed = true
+			book := list[round]
+			key := flibustaBookKey(book)
+			if seenBooks[key] {
+				continue
+			}
+			seenBooks[key] = true
+			results = append(results, book)
+			if len(results) >= flibustaMaxResults {
+				break
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	return results, fbCtx.Err()
 }
 
-func (f *Flibusta) parseOPDSBooks(content string) []models.SearchResult {
+func flibustaBookKey(book models.SearchResult) string {
+	if book.SourceID != "" {
+		return "id:" + book.SourceID
+	}
+	if book.DownloadURL != "" {
+		return "dl:" + book.DownloadURL
+	}
+	return "ta:" + normalizeSearchText(book.Title) + "\x00" + normalizeSearchText(book.Author)
+}
+
+func (f *Flibusta) parseOPDSBooks(content string, maxResults int) []models.SearchResult {
 	entries := flEntryRe.FindAllStringSubmatch(content, -1)
 
 	var results []models.SearchResult
 	for _, entry := range entries {
-		if len(results) >= 20 {
+		if maxResults > 0 && len(results) >= maxResults {
 			break
 		}
 		entryText := entry[1]
@@ -206,11 +317,16 @@ func (f *Flibusta) parseOPDSBooks(content string) []models.SearchResult {
 		// Derive format from MIME type.
 		format := formatFromMIME(bestFormat)
 
+		sourceID := ""
+		if bookID != "" {
+			sourceID = fmt.Sprintf("flibusta-%s", bookID)
+		}
+
 		results = append(results, models.SearchResult{
 			Source:      "flibusta",
 			Title:       title,
 			Author:      author,
-			SourceID:    fmt.Sprintf("flibusta-%s", bookID),
+			SourceID:    sourceID,
 			CoverURL:    coverURL,
 			URL:         bestHref,
 			DownloadURL: bestHref,

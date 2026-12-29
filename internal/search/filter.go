@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/JeremiahM37/librarr/internal/models"
 )
@@ -25,13 +26,14 @@ func IsSuspicious(title string) bool {
 	return false
 }
 
-var normRe = regexp.MustCompile(`[^a-z0-9]`)
+var normRe = regexp.MustCompile(`[^\p{L}\p{N}]`)
 
-// normalizeForDedup returns the first 60 chars of a lowercased, stripped title.
+// normalizeForDedup returns the first 60 runes of a lowercased, stripped title.
 func normalizeForDedup(title string) string {
-	n := normRe.ReplaceAllString(strings.ToLower(title), "")
-	if len(n) > 60 {
-		n = n[:60]
+	n := normRe.ReplaceAllString(normalizeSearchText(title), "")
+	runes := []rune(n)
+	if len(runes) > 60 {
+		n = string(runes[:60])
 	}
 	return n
 }
@@ -41,15 +43,15 @@ func normalizeForDedup(title string) string {
 // titleRelevanceScore returns how well a title matches the query (higher = better).
 // 3 = full query is substring, 2 = all query words present, 1 = partial match, 0 = minimal.
 func titleRelevanceScore(title, query string) int {
-	tLower := strings.ToLower(title)
-	qLower := strings.ToLower(query)
-	if strings.Contains(tLower, qLower) {
+	tNorm := normalizeSearchText(title)
+	qNorm := normalizeSearchText(query)
+	if strings.Contains(tNorm, qNorm) {
 		return 3 // exact substring match
 	}
-	qWords := strings.Fields(qLower)
+	qWords := strings.Fields(qNorm)
 	matched := 0
 	for _, w := range qWords {
-		if len(w) > 2 && strings.Contains(tLower, w) {
+		if utf8.RuneCountInString(w) > 2 && strings.Contains(tNorm, w) {
 			matched++
 		}
 	}
